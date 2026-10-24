@@ -1,0 +1,333 @@
+# Locus — Design Document (v1)
+
+> A geolocation helper and GeoGuessr trainer. Give it an image, a Street View link, or a random scene, and it finds the clues in the image, circles them, lists the possible answers with confidence levels, and builds **personalized drills** so you get better at spotting those clues yourself.
+
+This is a living document. Every phase in the roadmap (§5) ends with an update here.
+
+**Changelog**
+- v2.1: Phase 0a/0b done. Repo skeleton, venv, OSV-5M download script (§5.1).
+- v2: Added the three-step framing (§0.0). The roadmap now builds a rough end-to-end version first, then replaces one box at a time.
+- v1: Each ML component is now tagged **TOOL / BASELINE / BUILD**. The plan now centers on a self-built clue dataset. "Learn" is now an adaptive drill system instead of a link library. The roadmap has been reordered.
+- v0: Initial design.
+
+---
+
+## 0. Core ideas
+
+### 0.0 The three steps (the mental model for everything)
+When an image comes in:
+1. **Find clues.** A detector draws boxes: sign, plate, bollard, text. *Built from:* OWLv2 at first (borrowed), later your own fine-tuned YOLO.
+2. **Ask specialists.** A lookup table (not ML) sends each box to the right model: text → OCR + language ID, plate → plate classifier, bollard → bollard classifier. A **whole-scene specialist** handles things that aren't neat objects (vegetation, buildings, terrain). *Built from:* tools for solved problems; models you train on OSV-5M clue crops for the rest.
+3. **Combine.** Fusion merges every specialist's country probabilities into a final answer plus certainty. *Built from:* weights learned on held-out OSV-5M photos.
+
+**OSV-5M** (street photos with true GPS) feeds every step: it's the source of clue crops, of their free country labels, of training data for the scene model, and of the final test set. Each use draws on a separate split.
+
+### 0.1 Clues are evidence, fusion is inference
+Every clue extractor outputs the same thing: **where the clue is in the image, what it saw, and a probability distribution over regions.**
+
+```
+Clue {
+  id, type            # "text_language", "phone_number", "plate", "bollard", "pole", "sign_style", "driving_side", ...
+  region_px           # bbox or polygon in image coordinates (what we circle)
+  raw                 # what was seen: OCR text, crop reference, ...
+  candidates: [ {label: "FR", level: "country", p: 0.71}, {label: "BE", p: 0.12}, ... ]
+  explanation         # "Red-and-white bollard with black band; common in France"
+  drill_link          # → Learn drill for this clue type/region
+}
+```
+A **fusion** step combines all clues plus a whole-image prior into one final, calibrated distribution.
+
+### 0.2 Every ML component has one of three roles
+
+| Tag | Meaning | Rule |
+|---|---|---|
+| **TOOL** | Pretrained model or library used as-is | Only for solved problems (OCR, segmentation masks, phone parsing). Retraining these would teach little. |
+| **BASELINE** | Pretrained model used **as the number to beat** | Your own model must be compared against it in the eval harness. |
+| **BUILD** | You make it: data, model, training, evaluation | This is the core of the project. |
+
+### 0.3 The key data trick: labels for free
+OSV-5M images (and Mapillary images) come with GPS coordinates. If an auto-detector finds a bollard in a Norwegian image, that crop is labeled **"bollard, Norway"** without any manual work. This is called *weak supervision*. It lets you build a large clue dataset that doesn't exist publicly, and that dataset powers both your models (§2) and the Learn drills (§1.4).
+
+---
+
+## 1. UI structure
+
+### 1.1 Top-level navigation
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│  LOCUS        [ Analyze ]   [ Play ]   [ Learn ]       (profile) │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+| Mode | Purpose | Input |
+|---|---|---|
+| **Analyze** | "Where is this?" helper | Pasted/uploaded image, Street View URL, Mapillary URL |
+| **Play** | Full GeoGuessr-style rounds with a clue breakdown after each guess | Random scene (Mapillary / OSV-5M pool) |
+| **Learn** | Short drills targeting one skill, adapted to your weak spots | Generated from the Locus clue dataset |
+
+Play and Learn feed the same **skill profile**: every guess or drill answer updates your estimated mastery for each (clue type × region).
+
+### 1.2 Analyze page
+
+```
+┌───────────────────────────────────────────┬──────────────────────────┐
+│                                           │  TOP GUESSES             │
+│        IMAGE CANVAS                       │  1. France      71% ███▋ │
+│   (zoom/pan; SVG overlay on top)          │  2. Belgium     12% ▋    │
+│                                           │  3. Switzerland  6% ▎    │
+│     ①◯ sign        ②◯ bollard             │  ─────────────────────── │
+│                                           │  CLUES (sorted by impact)│
+│              ③◯ license plate             │  ① Text: French    [on]  │
+│                                           │     → FR / BE / CH       │
+│   [toggle overlays] [show heatmap]        │     🎯 Drill this →      │
+│                                           │  ② Bollard: FR     [on]  │
+├───────────────────────────────────────────┤  ③ Plate: EU, F band [on]│
+│  MAP: choropleth of fused probability     │  ④ Drives on right       │
+└───────────────────────────────────────────┴──────────────────────────┘
+```
+- **Hover on a clue card**: its circle is highlighted and the map shows only that clue's distribution.
+- **Toggle a clue on or off**: the fused map updates live. Fusion runs client-side.
+- **"Drill this"**: opens a Learn session for that clue type and region (e.g. "French vs Belgian bollards").
+- **Streaming**: clue cards appear as each extractor finishes.
+
+### 1.3 Play page
+
+```
+Round 3/5   ⏱ 1:42                                   Score: 11,840
+┌─────────────────────────────────────────┐ ┌─────────────────────┐
+│   Scene viewer (image or panorama via   │ │   Guess map         │
+│   Mapillary JS / Pannellum)             │ │   (click to place)  │
+│   [💡 Hint: reveal 1 clue (-500 pts)]   │ │   [ GUESS ]         │
+└─────────────────────────────────────────┘ └─────────────────────┘
+After guessing → Analyze-style breakdown + "the clue you missed was ②"
+               + "Add a drill on ② to your queue?"
+```
+Settings: region filter, time limit, "only scenes containing clue type X".
+
+### 1.4 Learn page: adaptive drills
+The user picks a goal, or accepts the suggested one. Locus then generates short sessions (about 10 exercises, 3–5 minutes).
+
+**Choosing a goal**
+```
+What do you want to train?
+  [ Bollards — Europe ]  [ Plates — South America ]  [ Scripts: Cyrillic languages ]
+  [ Road lines — Americas ] [ Canadian provinces ]   [ My weak spots (recommended) ]
+```
+
+**Exercise types** (all generated automatically from the clue dataset and scene pool):
+
+| Exercise | What the user does | What it trains |
+|---|---|---|
+| **Crop ID** | See one cropped clue (a bollard) → choose a country from 4 options | Recognizing a single clue |
+| **Pair discrimination** | Two lookalike options (Slovakia vs Czechia plates; Norway vs Sweden bollards) | Telling apart pairs you confuse |
+| **Spot the clue** | Full scene → click the most informative object. Compared against detector boxes | Knowing *where to look* |
+| **Narrow down** | Full scene with progressive reveals → pick a region, then refine | Combining several clues |
+| **Side-by-side review** | After a mistake: your answer vs the correct one, with example crops from both countries | Fixing a specific confusion |
+
+**How exercises are chosen (the adaptive part)**
+- Each (clue type × region) is a **skill**. Each exercise item has a **difficulty**.
+- An Elo-style model updates both after every answer. Your skill goes up when you beat hard items, and an item's difficulty goes up when many users miss it.
+- New items start with a difficulty from **your clue classifier's confidence**: crops the model finds ambiguous start out "hard".
+- Session builder: about 70% items near your current level, 20% review of items due under spaced repetition, and 10% stretch items. It also targets your top **confusion pairs** from Play mode.
+- One external link (Wikipedia / Plonk It) appears after the review step, for optional further reading. It isn't the main content.
+
+**Progress view**: a mastery heatmap (clue types × regions), your most common confusion pairs, and a streak/history chart.
+
+### 1.5 Frontend tech
+Next.js (React + TypeScript), Tailwind, MapLibre GL or Leaflet with OSM tiles, and an SVG/Konva overlay for circles. Mapillary JS for panoramas.
+
+---
+
+## 2. ML process
+
+### 2.1 Pipeline overview
+
+```
+input → 0. Ingest      EXIF GPS, URL parsing (lat/lng/heading), fetch image + metadata
+      → 1. Perception  global embedding · detection (your fine-tuned detector) · OCR · masks
+      → 2. Extractors  each → Clue{candidates}   (run in parallel)
+      → 3. Fusion      prior × Π clue likelihoods^w → calibrated distribution
+      → 4. Refine      (stretch) retrieval kNN / street-name lookup → lat/lng
+      → 5. Explain     explanations + drill links
+```
+
+### 2.2 Component table
+
+| Component | Role | Pretrained / external piece | What you build |
+|---|---|---|---|
+| **Whole-image geolocation** | BUILD (StreetCLIP, GeoCLIP = BASELINE) | Frozen CLIP/SigLIP image encoder | Linear probe → country; then a **geocell classification head** trained on OSV-5M; later partial fine-tuning |
+| **Clue dataset ("Locus-Clues")** | BUILD | OWLv2 / Grounding DINO for auto-boxes (TOOL) | Mining pipeline, crop extraction, inherited country labels, dedup, filtering, hand-corrected subset, dataset card |
+| **Clue detector** | BUILD (OWLv2 = BASELINE) | YOLO architecture + COCO weights | Fine-tune on your corrected boxes for classes like bollard, utility pole, plate, chevron, road sign, road line. Compare mAP/speed vs OWLv2 |
+| **Clue classifiers** (bollard, pole, plate, sign style, road line → country) | BUILD | Pretrained CNN/ViT backbone (for the fine-tuned version) | v1 a small CNN from scratch (learn the training loop); v2 fine-tuned backbone. Handle label noise and class imbalance |
+| **Driving side** | BUILD | — | Classifier on scene / road-region crops. Labels come free from country → driving side (Wikidata) |
+| **Text language** | TOOL | PaddleOCR + fastText language ID | Language → country mapping, handling short and noisy text |
+| **Phone numbers** | TOOL | libphonenumber | Regex candidate extraction from OCR text |
+| **EXIF GPS** | TOOL | — | Read metadata, strip it before storage |
+| **Masks for circles** | TOOL | SAM 2 (prompted with detector boxes) | — |
+| **Fusion + calibration** | BUILD | — | Product of experts → learned weights → temperature scaling. Reliability diagrams, ablations |
+| **Learn skill model** | BUILD | — | Elo-style user ability / item difficulty, spaced-repetition scheduler, exercise generator |
+| **Retrieval refinement** | BUILD (stretch) | FAISS (TOOL) | Embedding index over OSV-5M, kNN → lat/lng |
+| **Vegetation, sun** | Stretch | BioCLIP, GBIF, pysolar | Only if time allows; weak signals |
+
+About 60–70% of the ML is your own work (data, trained models, fusion, evaluation, skill modeling). Pretrained models do the solved sub-tasks and act as the baselines your models must beat.
+
+### 2.3 Clue dataset pipeline (the centerpiece)
+
+```
+OSV-5M / Mapillary images (with GPS)
+   │
+   ├─▶ OWLv2 prompts: "bollard", "utility pole", "license plate", "road sign", ...
+   │       → boxes + scores
+   ├─▶ filter: score threshold, min size, blur/occlusion check
+   ├─▶ crop + store:  crop_id, image_id, class, box, lat, lng, country (inherited)
+   ├─▶ dedup: perceptual hash / embedding similarity (same bollard from 5 frames)
+   ├─▶ hand-correct ~500–1000 boxes in Label Studio  → gold set for detector training + eval
+   └─▶ splits: by geography/sequence, not random (avoid leaking the same street into test)
+```
+Main issues you'll face and write up:
+- **Label noise.** A crop labeled "Norway" might be an unusual Swedish-style bollard, or a detector false positive.
+- **Class imbalance.** There are far more images from the US than from Bhutan.
+- **Leakage.** Neighboring frames look nearly identical, so splits must be by geography or sequence.
+
+### 2.4 Fusion
+1. **v0**: `log P(r) = log prior(r) + Σ_i w_i · log P_i(r) + const`, with hand-set weights.
+2. **v1**: learn `w_i` + temperature on a validation set (logistic regression over clue log-probs).
+3. **v2**: calibration. Expected Calibration Error (ECE) and reliability diagrams, so that "71%" means right about 71% of the time.
+4. **v3 (stretch)**: a small learned model over clue features, to capture interactions.
+
+### 2.5 Evaluation (built in Phase 1, used in every phase)
+- Data: a held-out OSV-5M split plus a fixed dev subset for quick runs.
+- Geolocation: country top-1/top-5, median distance (km), % within 25/200/750/2500 km, GeoGuessr score `5000·exp(−d/1492.7)`.
+- Detector: mAP@0.5 on the gold set.
+- Classifiers: accuracy, confusion matrix, coverage (how often the clue fires) × accuracy when it fires.
+- Fusion: ECE, plus an **ablation table** (accuracy with and without each clue).
+- Keep `EXPERIMENTS.md`: one entry per run (date, change, numbers, takeaway).
+
+---
+
+## 3. System design
+
+### 3.1 Architecture
+
+```
+┌──────────────────────────┐        ┌───────────────────────────────────────────┐
+│  Next.js frontend        │  HTTPS │  FastAPI — API service                    │
+│  Analyze / Play / Learn  │───────▶│  /analyze /jobs /games /drills /me        │
+│  client-side fusion      │◀─SSE───│  validation, rate limit, URL parsing      │
+└──────────────────────────┘        └──────┬───────────────┬────────────────────┘
+                                           │ enqueue        │ read/write
+                                           ▼                ▼
+                               ┌────────────────────┐  ┌───────────────────────────┐
+                               │ Redis              │  │ Postgres + PostGIS        │
+                               │ job queue, cache,  │  │ users, games, analyses,   │
+                               │ pub/sub → SSE      │  │ clue_crops, drill_items,  │
+                               └─────────┬──────────┘  │ attempts, skill_state,    │
+                                         ▼             │ region polygons           │
+                               ┌──────────────────────┐└───────────────────────────┘
+                               │ Inference worker(s)  │──▶ Object storage (crops, images)
+                               │ models loaded once   │
+                               └──────────┬───────────┘
+                                          ▼ (cached, rate-limited)
+                    Mapillary · Street View Static · Nominatim/Overpass · Wikidata
+
+Offline (your laptop / Colab / Kaggle):
+   dataset mining jobs → training scripts → eval harness → versioned model weights
+```
+
+### 3.2 Key decisions
+- **API and inference worker are separate.** Inference is slow and memory-heavy; a queue keeps the API responsive and lets workers scale on their own.
+- **SSE** streams clue results one by one.
+- **Offline and online are separate.** Dataset mining and training are batch jobs. The server only loads finished, versioned weights.
+- **Learn mostly doesn't need the GPU.** Drill items are pre-generated from the clue dataset and stored in Postgres, so serving a drill is just a database query plus the skill-model update.
+- **Caching** by image hash, and for all third-party lookups (rate limits, $0 budget).
+
+### 3.3 Data model (Learn-related)
+
+```
+clue_crops   (id, image_id, class, bbox, country, admin1, model_conf, verified)
+drill_items  (id, exercise_type, skill_key, payload_json, difficulty, n_attempts)
+attempts     (user_id, item_id, correct, answer, response_ms, ts)
+skill_state  (user_id, skill_key, rating, last_seen, next_due)
+confusions   (user_id, true_label, guessed_label, count)
+```
+
+### 3.4 API sketch
+
+```
+POST /api/analyze                {image | sv_url | mapillary_id}  → {job_id}
+GET  /api/jobs/{id}/stream       SSE clue events → final
+POST /api/games                  {settings}                        → round 1
+POST /api/games/{id}/guess       {lat, lng, hints_used}            → truth, score, clues
+POST /api/drills/sessions        {goal | "weak_spots"}             → 10 items
+POST /api/drills/attempts        {item_id, answer, ms}             → correct?, review payload
+GET  /api/me/skills                                                → mastery heatmap, confusions
+```
+
+### 3.5 Scene and data sources
+- **OSV-5M**: training, evaluation, clue mining, and the offline Play pool. Derived from Mapillary (CC-BY-SA); attribute it.
+- **Mapillary API**: fresh scenes for Play, more mining. Free with a token.
+- **Google Street View**: Analyze-mode links and display only. **Google's terms forbid training on its imagery or building datasets from it.**
+
+### 3.6 Repo layout
+
+```
+locus/
+  apps/web/                 Next.js
+  services/api/             FastAPI
+  services/worker/          inference pipeline
+  ml/
+    data/                   OSV-5M loaders, clue mining pipeline
+    models/                 geolocation head, classifiers, detector configs
+    training/               training scripts + notebooks
+    extractors/             one module per clue type (shared interface)
+    fusion/
+    eval/                   metrics, baselines, ablations
+  learn/                    exercise generators, skill model, scheduler
+  data/                     (gitignored) datasets, indexes, weights
+  infra/                    docker-compose, deploy
+  DESIGN.md  EXPERIMENTS.md
+```
+
+### 3.7 Deployment
+Develop locally (`docker compose` for Postgres/Redis/MinIO). Train on Colab/Kaggle free GPUs. Demo: frontend on Vercel, ML backend on a Hugging Face Space. Check free-tier limits when we get there.
+
+---
+
+## 4. Additional suggestions
+1. **Evaluate before building.** Every model change should show up as a number in `EXPERIMENTS.md`.
+2. **Split by geography.** Near-duplicate frames make random splits look far better than reality.
+3. **Show weak clues as weak.** The UI should label low-information clues as such.
+4. **Big VLMs are not the predictor.** At most they could write explanation text.
+5. **Résumé story**: "Built a weakly supervised dataset of N geo-clue crops; trained clue classifiers and a fine-tuned detector; designed calibrated probabilistic fusion; beat StreetCLIP by X pts on country accuracy; built an adaptive drill system using Elo-style skill modeling."
+6. **Respect sources**: Mapillary attribution, Nominatim's 1 req/s limit, no Google imagery for training.
+
+---
+
+## 5. Roadmap
+
+Strategy: first build a **rough end-to-end version** of all three steps from borrowed parts, with a score. Then **replace one box at a time** with your own, and each replacement should raise the score.
+
+| # | Phase | Which box | Output |
+|---|---|---|---|
+| 0 | Setup + data exploration | — | Repo, env, a small OSV-5M slice, exploration notebook |
+| 1 | Rough end-to-end version + eval harness | All 3, borrowed | OWLv2 → lookup table → OCR/language/phone + StreetCLIP → simple averaging; script scores against true GPS (baseline numbers) |
+| 2 | Your whole-scene model | Step 2 (scene) | Linear probe → geocell head on frozen CLIP; beats StreetCLIP (**M1**) |
+| 3 | Clue dataset mining | Data for step 2 | Phase 1 detector crops thousands of clues; country labels inherited from GPS; dedup; geographic splits (Locus-Clues v1) |
+| 4 | Clue classifiers | Step 2 (objects) | Bollard/plate/pole/driving side: from-scratch CNN vs fine-tuned backbone |
+| 5 | Your own detector | Step 1 | ~500–1000 hand-corrected boxes; fine-tuned YOLO vs OWLv2 (mAP, speed) |
+| 6 | Learned fusion + calibration | Step 3 | Learned weights, temperature scaling, ECE, ablation table (**M2**) |
+| 7 | API + Analyze UI | Product | FastAPI + Next.js: circles, clue cards, map, toggles |
+| 8 | Learn: drills + skill model | Product | Exercise generators, Elo skill model, spaced repetition |
+| 9 | Play mode | Product | Scene pool, scoring, hints, feeds skill profile (**M3**) |
+| 10 | Production-ize | Product | Redis queue, workers, SSE, caching, deploy |
+| S | Stretch | — | Retrieval kNN, admin-1 level, partial fine-tuning, vegetation, sun |
+
+### 5.1 Progress log
+**Phase 0, in progress**
+- 0a ✅ git repo, `ml/` skeleton, `.gitignore` (`data/`, weights, `.venv/`). Env = plain `venv` + `requirements.txt` (`python3 -m venv .venv`, Python 3.11). Conda was dropped: the base Anaconda's libmamba solver is broken and the classic solver hung. Jupyter kernel: "Python (locus)".
+- 0b ✅ `scripts/download_osv5m.py` fetches `train.csv`/`test.csv` → Parquet (drops `thumb_original_url`; IDs kept as strings) plus image shards (default: `images/train/00`), then deletes the CSVs. Current slice on disk (2.8 GB): `data/osv5m/{train,test}.parquet` (4,894,684 / 210,122 rows) + `images/train/00/*.jpg` (50,000 images, all matched to metadata by `id`).
+  - OSV-5M facts: train = 98 zips × ~2.5 GB (~250 GB total), test = 5 zips (~9.4 GB). Metadata columns include `country`, `sequence`, `captured_at`, `drive_side`, `climate`, `land_cover`, `road_index`, `dist_sea`, `region`/`sub-region`/`city`, `quadtree_10_1000`, `creator_id`.
+  - Hardware: M1, 8 GB RAM, ~50 GB free disk, so work on slices and stream large files.
+- 0c ⏳ exploration notebook (user writes; checklist: columns, country imbalance → trivial baseline, map, sequences/leakage, image grid, official-split leakage, load speed).
+- 0d ⏳ dev subset + split decision, first EXPERIMENTS.md entry.

@@ -1,0 +1,17 @@
+# Data, weights, caches: never commit (large + license-bound)
+/data/
+*.pt
+*.pth
+*.safetensors
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Env / OS
+.env
+.DS_Store
+
+# Virtual env
+.venv/

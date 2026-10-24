@@ -1,0 +1,10 @@
+# Phase 0: data download + exploration
+numpy
+pandas
+pyarrow
+matplotlib
+pillow
+tqdm
+jupyterlab
+ipykernel
+huggingface_hub
