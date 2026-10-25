@@ -19,6 +19,30 @@ Every model outputs a ranked list of countries (best guess first) and one map po
 - **test_unseen** has only new photographers, so it's the honest score.
 - **val / dev** are for tuning and never count as the final result.
 
+## 2026-10-25: Phase 1b StreetCLIP zero-shot (whole-scene specialist)
+- **Change:** first model that looks at the photo. `ml/extractors/streetclip.py`: StreetCLIP (CLIP ViT-L/14-336 trained on street photos, CC BY-NC 4.0) compares each photo with 222 sentences "A Street View photo in {country}." and softmaxes the similarities into country probabilities. No training on our data (zero-shot). No prior (`--prior none`).
+- **Data:** dev (1,000 val images, ~test country mix). 0.37 s per image on the M1 GPU (MPS).
+- **Numbers:**
+
+| dev | top-1 | top-5 | macro top-1 | median km | ≤25 km | ≤200 km | ≤750 km | ≤2500 km | GeoGuessr |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| always_us (0d) | 14.0% | 25.8% | 1.0% | 8,327 | 0.0% | 0.0% | 2.0% | 18.8% | 461 |
+| StreetCLIP, plain prompts (v1) | 58.1% | 84.8% | 46.1% | 831 | 1.5% | 14.4% | 46.5% | 80.9% | 2,681 |
+| **StreetCLIP, Georgia fix (v2)** | **60.7%** | **84.8%** | **46.3%** | **824** | 1.5% | 14.4% | 46.8% | 83.6% | **2,753** |
+| v2 + train prior (preview of 1e) | 68.8% | 91.3% | 41.4% | 814 | 1.3% | 13.1% | 47.8% | 85.3% | 2,809 |
+| true_country_point (0d ceiling) | 100% | 100% | 100% | 400 | 2.8% | 25.0% | 67.4% | 97.2% | 3,500 |
+
+  Per continent (v2, top-1): Oceania 84%, North America 78%, Asia 64%, South America 52%, Europe 51%, Africa 32%.
+
+- **Takeaways:**
+  - **One model gets most of the way:** 461 → 2,753 points, about 79% of the 3,500-point ceiling for a country-only guess.
+  - **Georgia bug:** with plain prompts, 29 of 140 US photos (all 14 from the US state of Georgia, plus neighbouring states) were called the country Georgia. StreetCLIP's captions name US states, so "Georgia" means the state. Renaming the prompt to "Georgia, the Caucasus" removed all 29 errors (+2.6 pts top-1, +72 points). Rewording ("a photo taken in…", bare names) was worse. Dev has only 1 photo from the country Georgia, so the fix's effect on real Georgian photos is untested.
+  - **Remaining confusions are neighbours:** AR→PY (12), RU→BY / FI / UA (22 total), US↔CA (17), FR→CH, NO→SE, DE→AT. That's the gap text clues (1d) should close: language and phone numbers separate exactly these pairs.
+  - **Africa is weakest** (32% top-1). StreetCLIP's training data leans western.
+  - **Calibrated:** when it says 80% it's right 86% of the time; at 40% it's right 39%. Slightly under-confident overall (mean confidence 59% vs 61% accuracy), so fusion can use its probabilities about as they are.
+  - **The train prior** adds 8 pts top-1 but costs 5 pts macro top-1 (it pushes guesses toward big countries). Which prior to use is decided in 1e.
+  - Not yet measured on test_unseen / test_official, so we don't know yet whether StreetCLIP uses photographer shortcuts (1f).
+
 ## 2026-10-25: Phase 0d reference baselines (no pixels)
 - **Change:** first entry (metrics explained at the top of this file). Four predictors that never look at the image (`scripts/run_baselines.py`):
   - `always_us`: guess the most common train country at its representative point (top-5 = the five most common).

@@ -11,3 +11,6 @@ huggingface_hub
 scikit-learn
 pytest
 tabulate
+torch
+transformers
+pycountry

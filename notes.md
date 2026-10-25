@@ -44,6 +44,25 @@ In this step we build test sets, metrics, and baseline scores on the OSV-5M data
      - *Know the true country, guess its centre point:* a ceiling of ~3,250–3,680 GeoGuessr points. A country-only model (Phase 1) can't beat this.
 
 ### Phase 1: Rough End-to-End Version
+In this step we build all three steps (find clues, ask specialists, combine) from borrowed models and get a first real score on photos. Every specialist outputs the same thing: a probability for each of the 222 countries, so later phases can swap in our own models without changing anything else.
+
+- **1a Pipeline Skeleton.** The plumbing every specialist plugs into. No ML yet.
+  1. **Clue** (`ml/clues.py`): the shared output format - type, box, what was seen, and a country distribution.
+
+  2. **Runner with cache** (`scripts/run_extractors.py`): runs specialists over an image set once and saves their clues to `data/runs/`. Models take seconds per image; fusion and scoring take milliseconds, so we can re-tune fusion without re-running models.
+
+  3. **Scoring** (`scripts/score.py`): combines each image's clues with fusion v0 and scores them with the 0d metrics, overall and per continent.
+
+  4. **Sanity check:** a fake specialist that always returns train frequencies reproduces the 0d always-US baseline exactly (14.0% top-1, 461 points on dev).
+
+- **1b StreetCLIP** (`ml/extractors/streetclip.py`). The whole-scene specialist, borrowed for now (tagged BASELINE; our Phase 2 model must beat it).
+  1. **How it works:** StreetCLIP turns a photo and a sentence into vectors in the same space. We compare each photo with 222 sentences ("A Street View photo in France.") and turn the similarities into country probabilities. No training on our data (zero-shot).
+
+  2. **Result on dev:** 60.7% top-1 and 2,753 GeoGuessr points, up from 14.0% and 461 for always-US. That's ~79% of the 3,500-point ceiling for a country-only guess.
+
+  3. **Georgia bug:** 29 of 140 US photos were called the country Georgia, because StreetCLIP's training captions use "Georgia" for the US state. Renaming the prompt to "Georgia, the Caucasus" fixed all 29.
+
+  4. **Findings:** remaining mistakes are mostly neighbours (Argentina→Paraguay, Russia→Belarus, US↔Canada), which text clues should fix. Africa is weakest (32% top-1). Its confidence is honest - when it says 80% it's right ~86% of the time.
 
 ---
 
@@ -58,6 +77,14 @@ Committed code (the `data/` folder is generated and never committed):
 - **`requirements.txt`**: Python packages to install. *0a.*
 - **`.gitignore`**: keeps `data/`, weights, `.venv/` and caches out of git. *0a.*
 - **`scripts/`**: runnable programs, each producing files in `data/`.
+  - **`run_extractors.py`**: runs specialists over a set and caches their clues. *1a.* Uses `ml/data/images.py` and `ml/extractors/registry.py`; writes `data/runs/<set>/<extractor>.jsonl`, read by `score.py`.
+    - Pick image ids (dev, or a fixed sample of a split's on-disk images with `--limit`).
+    - Skip images already in the cache with the same extractor version; delete lines from older versions.
+    - For each remaining image: open it, call the extractor, append one JSON line (id, version, seconds, clues).
+  - **`score.py`**: scores cached clues. *1a onward.* Reads `data/runs/`; uses `ml/fusion/v0.py` and `ml/eval/metrics.py`.
+    - Load every image's clues from the chosen extractors.
+    - Fuse them into one distribution (with a flat, train, or no prior).
+    - Top-5 countries = prediction; map point = top country's representative point; print metrics overall and per continent.
   - **`download_osv5m.py`**: downloads metadata and image shards. *0b.* Produces `data/osv5m/`; everything else reads it.
     - Download `train.csv` / `test.csv` from Hugging Face.
     - Stream each CSV in 500k-row chunks into Parquet with a fixed schema (IDs stay text); delete the CSV.
@@ -80,6 +107,9 @@ Committed code (the `data/` folder is generated and never committed):
     - Build each predictor's guesses (top-5 countries plus a map point): always-US, random-by-frequency, contributor's usual country, true country's point.
     - Call `summarize()` for each predictor and set, then print the tables.
 - **`ml/`**: the reusable library (imported by scripts and, later, models).
+  - **`clues.py`**: the `Clue` record and the fixed country order (`countries()`, from `data/derived/countries.parquet`). *1a.* Used by every extractor, fusion and scoring.
+    - Checks a clue's distribution covers every country and sums to 1.
+    - Converts clues to and from JSON for the cache.
   - **`data/`**
     - **`quadtree.py`**: rebuilds OSV-5M's `quadtree_10_N` map cells exactly. *0c.* Used in the notebook; Phase 2 geocell classes.
       - Start with a box around all points; if it holds ≥ N images and depth < 10, cut it into 4 at the midpoints.
@@ -88,15 +118,28 @@ Committed code (the `data/` folder is generated and never committed):
       - Per sequence: contributor, first/last time and position.
       - Sort by (contributor, start time); a sequence continues the previous drive if it starts within 5 min (≤5 min overlap allowed) and 2 km of it.
       - Drive ID = running count of "new drive" starts.
+    - **`country_names.py`**: country code → everyday English name for text prompts ("Russia", not "Russian Federation"). *1b.*
+    - **`images.py`**: finds image files on disk and the ids in each set. *1a.* Used by `run_extractors.py` and `score.py`.
     - **`geo.py`**: `haversine_km`, the great-circle distance between two lat/lon points. *0d.* Used by drives, splits, the country table and metrics.
   - **`eval/`**
     - **`metrics.py`**: all scoring. *0d onward.* Used by `run_baselines.py` and every future model.
       - `summarize()`: distance per image → median, % within each threshold, mean GeoGuessr score; top-k country hits → top-1, top-5, macro top-1.
       - `by_group()`: the same metrics per group (e.g. continent).
     - **`continents.py`**: country code → continent table for per-region breakdowns. *0d.*
-  - **`extractors/`, `models/`, `training/`, `fusion/`**: empty placeholders for Phases 1–6.
+  - **`extractors/`**: the specialists. *1a onward.*
+    - **`base.py`**: the interface - photo in, list of Clues out; `name` and `version` drive the cache.
+    - **`registry.py`**: extractor name → class, so scripts pick extractors by name.
+    - **`prior.py`**: fake specialist that ignores the photo and returns train frequencies. Sanity check for the pipeline.
+    - **`streetclip.py`**: StreetCLIP zero-shot scene specialist. *1b.* Uses `ml/data/country_names.py`; runs on the Mac GPU (MPS).
+      - Once: encode one sentence per country ("A Street View photo in {name}."), with "Georgia, the Caucasus" for GE.
+      - Per photo: encode the image, cosine similarity to every sentence, ×100, softmax → one `scene` clue.
+      - Keeps the image embedding in the clue, so prompt variants can be re-scored without re-running the model.
+  - **`fusion/v0.py`**: `fuse()` - log prior + weighted sum of each clue's log probabilities, back to probabilities. *1a; weights tuned in 1e.*
+  - **`models/`, `training/`**: empty placeholders for Phases 2–6.
 - **`notebooks/osv5m_analysis.ipynb`**: the Phase 0c analysis, one numbered section per column group, ending in a summary table. *0c.* Reads `data/osv5m/` and `data/derived/`.
-- **`tests/test_metrics.py`**: checks haversine (Paris→London ≈ 343 km, across the date line), the GeoGuessr formula, top-k logic and continent coverage. *0d.* Run with `python -m pytest tests`.
+- **`tests/`**: run with `python -m pytest tests`.
+  - **`test_metrics.py`**: checks haversine (Paris→London ≈ 343 km, across the date line), the GeoGuessr formula, top-k logic and continent coverage. *0d.*
+  - **`test_pipeline.py`**: checks Clue JSON round-trip, building distributions, that fusion sharpens agreeing clues and ignores zero-weight ones, and that the cache drops lines from old extractor versions. *1a.*
 
 Generated data (not in git):
 - **`data/osv5m/`**: `train.parquet`, `test.parquet`, `images/train/{00,01,02}/*.jpg`.
@@ -104,6 +147,7 @@ Generated data (not in git):
   - `splits.parquet` (id → set, dev flag, drive, contributor, country)
   - one `.txt` ID list per set
   - `summary.json`
+- **`data/runs/<set>/<extractor>.jsonl`**: cached clues, one line per image.
 - **`data/derived/`**
   - `countries.parquet`
   - `baselines.json`
