@@ -15,3 +15,6 @@ __pycache__/
 
 # Virtual env
 .venv/
+
+# Local-only notes for Claude sessions
+CLAUDE.md

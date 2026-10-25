@@ -5,6 +5,7 @@
 This is a living document. Every phase in the roadmap (§5) ends with an update here.
 
 **Changelog**
+- v2.3: Phase 0d done: contributor-disjoint splits + dev set, drive IDs, country table (medoids, drive-side fix), metrics module, no-pixel baselines (§5.1, EXPERIMENTS.md). Phase 0 complete.
 - v2.2: Phase 0c analysis (`notebooks/osv5m_analysis.ipynb`): quadtree reproduced, overlay scan, contributor leakage in official test (§5.1).
 - v2.1: Phase 0a/0b done. Repo skeleton, venv, OSV-5M download script (§5.1).
 - v2: Added the three-step framing (§0.0). The roadmap now builds a rough end-to-end version first, then replaces one box at a time.
@@ -325,7 +326,7 @@ Strategy: first build a **rough end-to-end version** of all three steps from bor
 | S | Stretch | — | Retrieval kNN, admin-1 level, partial fine-tuning, vegetation, sun |
 
 ### 5.1 Progress log
-**Phase 0, in progress**
+**Phase 0 ✅ done**
 - 0a ✅ git repo, `ml/` skeleton, `.gitignore` (`data/`, weights, `.venv/`). Env = plain `venv` + `requirements.txt` (`python3 -m venv .venv`, Python 3.11). Conda was dropped: the base Anaconda's libmamba solver is broken and the classic solver hung. Jupyter kernel: "Python (locus)".
 - 0b ✅ `scripts/download_osv5m.py` fetches `train.csv`/`test.csv` → Parquet (drops `thumb_original_url`; IDs kept as strings) plus image shards (default: `images/train/00`), then deletes the CSVs. Current slice on disk (2.8 GB): `data/osv5m/{train,test}.parquet` (4,894,684 / 210,122 rows) + `images/train/00/*.jpg` (50,000 images, all matched to metadata by `id`).
   - OSV-5M facts: train = 98 zips × ~2.5 GB (~250 GB total), test = 5 zips (~9.4 GB). Metadata columns include `country`, `sequence`, `captured_at`, `drive_side`, `climate`, `land_cover`, `road_index`, `dist_sea`, `region`/`sub-region`/`city`, `quadtree_10_1000`, `creator_id`.
@@ -343,4 +344,12 @@ Strategy: first build a **rough end-to-end version** of all three steps from bor
   - **Sequence** = one contributor's upload chunk, cut by Mapillary's tools on time/distance gaps. Long drives get split: 32% of a contributor's next sequences start within 5 min and 2 km. **Test is ~1 km from train**, but 98% of test images share a contributor with train and 29% have a same-contributor, same-hour train neighbour, so official test scores can include photographer/camera shortcuts. **Plan: add a contributor-disjoint dev split in 0d.**
   - **Quadtree** reproduced exactly (100% of IDs, all 7 N) by `ml/data/quadtree.py`: root = data bbox, split at **≥ N** images, max depth 10, midpoint cuts, children SW→SE→NW→NE, DFS-numbered leaves (Z-order), empty children dropped. Test uses the train tree. IDs encode nothing on their own, so look up boxes in `data/derived/quadtree_cells.parquet`. Dense cities hit depth 10 (~25×14 km in Paris), which caps cell precision.
   - **Overlays:** `scripts/scan_overlays.py` (no ML: per contributor×country average photo, static + sharp pixels in the top/bottom bands). Flags 70–124 groups = **7–12% of train** (60% of train scanned); worst-hit countries are KW 95%, RW 92%, QA 73%, SV 71%. Cropping the top 12% + bottom 25% removes a median 81% of overlay pixels but fully cleans only ~40% of groups. Deleting `creator_id` doesn't help (the model sees pixels). Plan: crop and/or mask, cap per-contributor share, contributor-disjoint eval, saliency checks in Phase 2. Clue-crop classifiers (Phase 4) are mostly unaffected.
-- 0d ⏳ dev subset + split decision, first EXPERIMENTS.md entry.
+- 0d ✅ splits, dev set, metrics, baselines.
+  - **Drives** (`ml/data/drives.py`): sequences sorted per contributor; a sequence continues the previous drive if it starts ≤5 min after it ended (≤5 min overlap allowed) and ≤2 km from its last frame. 1.47M sequences → 975k drives. **10.8% of official test images share a drive with a train image** (another leakage measure).
+  - **Splits** (`scripts/make_splits.py` → `data/splits/`: `splits.parquet` with id/split/dev/drive, one `.txt` id list per set, `summary.json`). Unit = contributor. Contributors with >5,000 images (143 accounts, 51% of train) always stay in train. Per home country, contributors in hashed order fill val to 3%, then test_unseen to 3%, never letting a set exceed 6% of a country. Train images within **250 m** of val/test_unseen are dropped (1 km, the official gap, would cost 9% of train and half of HK/SG). Result: train 4.46M, val 172k (182 countries), test_unseen 172k (164 countries), test_official 210k unchanged, dropped 85k. **40 / 58 countries have no val / test_unseen** images: they're dominated by big contributors (TT, PK, KW, …). Report them as a known gap.
+  - **Dev** = 1,000 val images with pixels on disk, per-country quotas following the official test mix (US 14% vs 11.4% in test; 102 countries). Needed more pixels: train image shards 00–02 are now on disk (150k images, 7.5 GB).
+  - **Country table** (`scripts/make_country_table.py` → `data/derived/countries.parquet`): representative point = image medoid of train photos; counts per split; `rare` = <1000 train images (82 countries); `drive_side` from a fixed left-hand list. The dataset column is wrong for **8 left-hand countries**: GB, TZ, BN, VG, MO, FK, VI, CX. KY, TO, TV appear only in test.
+  - **Metrics** (`ml/eval/metrics.py`, tests in `tests/`): top-1/top-5/macro top-1, median km, % within 25/200/750/2500 km, GeoGuessr score; `by_group` + `region_of` for per-region breakdowns (`ml/eval/continents.py`).
+  - **Baselines** (`scripts/run_baselines.py`, EXPERIMENTS.md): test_official floor = 11.4% top-1 / 366 pts; contributor oracle = **68.3% / 2,883 pts** on test_official but floor-level on test_unseen; perfect-country ceiling = 3,247 (official) / 3,680 (unseen) pts.
+
+**Rule from here on:** tune on val/dev only; report test_official and test_unseen side by side.
