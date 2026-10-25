@@ -15,3 +15,7 @@ torch
 transformers
 pycountry
 torchvision
+easyocr
+fasttext-numpy2-wheel
+babel
+phonenumbers

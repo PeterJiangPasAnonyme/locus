@@ -4,13 +4,20 @@
 
 Each clue is a "vote" P_i over countries. Multiplying votes (adding logs) means a country
 must be plausible under *every* clue to win; a weight w_i < 1 softens a clue we trust less.
-An image with no clues falls back to the prior alone. Weights are tuned in step 1e; this file
-only defines the formula.
+An image with no clues falls back to the prior alone.
+
+Settings chosen on dev in step 1e (scripts/tune_fusion.py, EXPERIMENTS.md):
+  PRIOR_ALPHA  log prior = PRIOR_ALPHA * log(train share). 0.75 tempers the train mix (US 25%)
+               toward even, since dev and the official test are more even than train.
+  WEIGHTS      StreetCLIP at 1 (it is already calibrated); the language clue at 0.25 because it
+               was a coin flip on dev; phone numbers at 1 (rare, but specific when right).
 """
 
 import numpy as np
 
 EPS = 1e-6  # floor so a clue saying "0% for France" can't veto France outright
+PRIOR_ALPHA = 0.75
+WEIGHTS = {"scene": 1.0, "text_language": 0.25, "phone_number": 1.0}
 
 
 def fuse(clues, weights: dict[str, float] | None = None, log_prior: np.ndarray | None = None) -> np.ndarray:

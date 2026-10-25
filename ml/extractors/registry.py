@@ -18,10 +18,16 @@ def _owlv2():
     return OWLv2Extractor
 
 
+def _text():
+    from ml.extractors.text import TextExtractor
+    return TextExtractor
+
+
 EXTRACTORS = {
     "prior": _prior,
     "streetclip": _streetclip,
     "owlv2": _owlv2,
+    "text": _text,
 }
 
 

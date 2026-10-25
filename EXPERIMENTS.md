@@ -19,6 +19,68 @@ Every model outputs a ranked list of countries (best guess first) and one map po
 - **test_unseen** has only new photographers, so it's the honest score.
 - **val / dev** are for tuning and never count as the final result.
 
+## 2026-10-25: Phase 1e fusion v0 (prior strength, clue weights, map pin)
+- **Change:** chose fusion v0's settings on dev (`scripts/tune_fusion.py`, cached clues only) and added a second way to place the map pin (`ml/fusion/pin.py`). Fused log-probability = α · log(train share) + Σ w_type · log P_clue. The **expected-score pin** picks, from 50 sampled train photo locations per country (11k candidates), the point with the highest *expected* GeoGuessr score under the fused distribution, instead of the top country's single point. **NLL** (negative log-likelihood, the average of −log P(true country)) is the tuning yardstick for confidence: lower = more probability on the right answer. It punishes confident mistakes, which top-1 ignores.
+- **Data:** dev (1,000). `tm_` columns reweight dev photos so the country mix matches train (each photo × train_share / dev_share): a stand-in for test_unseen, which follows the train mix, while dev follows the official test mix.
+- **Numbers** (prior strength × StreetCLIP weight, expected-score pin; extract):
+
+| α | w_scene | top-1 | macro | NLL | GeoGuessr | tm top-1 | tm NLL | tm GeoGuessr |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 0 (flat) | 1 | 60.7% | 46.3% | 1.445 | 2,756 | 62.4% | 1.286 | 3,006 |
+| 0.25 | 1 | 66.2% | 47.1% | 1.221 | 2,863 | 70.3% | 1.025 | 3,096 |
+| 0.5 | 1 | 68.2% | 46.5% | 1.121 | 2,925 | 73.2% | 0.891 | 3,128 |
+| **0.75** | **1** | **68.8%** | 42.7% | **1.092** | **2,935** | 75.5% | 0.821 | **3,145** |
+| 1 (train mix) | 1 | 68.8% | 41.4% | 1.114 | 2,924 | 77.4% | 0.794 | 3,127 |
+| 1 | 1.25 | 68.5% | 42.1% | 1.155 | 2,942 | 75.5% | 0.848 | 3,129 |
+
+  Text weights at α = 0.75: every w_text_language in {0, 0.1, 0.25, 0.5} gives top-1 68.7–68.8% and NLL 1.090–1.092; w = 1 is slightly worse (NLL 1.092 → 1.093, GeoGuessr −4). Phone weight 1 adds +3 points (one photo).
+
+  Ablation at the chosen settings (α 0.75; weights scene 1, text_language 0.25, phone 1):
+
+| Config | top-1 | top-5 | macro | NLL | median km | GeoGuessr | tm GeoGuessr |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| Train prior only | 14.0% | 25.8% | 1.0% | 4.316 | 8,327 | 461 | 634 |
+| StreetCLIP, flat prior | 60.7% | 84.8% | 46.3% | 1.445 | 824 | 2,753 | 2,959 |
+| StreetCLIP, full train prior | 68.8% | 91.3% | 41.4% | 1.114 | 814 | 2,809 | 3,036 |
+| StreetCLIP, α 0.75 | 68.8% | 90.5% | 42.7% | 1.092 | 812 | 2,835 | 3,048 |
+| + text language | 68.8% | 90.5% | 42.7% | 1.091 | 812 | 2,835 | 3,048 |
+| + phone number | 68.8% | 90.5% | 42.7% | 1.090 | 811 | 2,838 | 3,049 |
+| **+ expected-score pin (final v0)** | **68.8%** | **90.5%** | **42.7%** | **1.090** | **603** | **2,938** | **3,145** |
+| Final minus StreetCLIP | 13.9% | 25.8% | 1.0% | 4.222 | 7,097 | 538 | 1,154 |
+| Final minus text | 68.8% | 90.5% | 42.7% | 1.092 | 603 | 2,935 | 3,145 |
+| Final minus prior | 60.7% | 84.8% | 46.3% | 1.443 | 680 | 2,759 | 3,007 |
+
+  Paired bootstrap on dev (5,000 resamples, 95% interval): prior α 0.75 vs flat **+82 points [+28, +137]**, +8.1 top-1 [+5.8, +10.6]; expected-score vs country pin **+100 points [+53, +148]**, top-1 unchanged by construction; text + phone **+3 points [−0.5, +9]**, changes 3 photos.
+
+- **Takeaways:**
+  - **The prior is worth ~8 top-1 points even on a test-mix set.** Only the ratio α / w_scene changes the ranking; w_scene alone is a temperature (it changes confidence, not order). StreetCLIP at weight 1 is already best calibrated, so the choice is α. NLL is flat-bottomed between 0.5 and 1; 0.75 has the best dev NLL and is near the top on both mixes. **Cost: macro top-1 46% → 43%**, since the prior pulls small countries toward big neighbours (PY → AR). The train mix itself would prefer α = 1.
+  - **The pin was the biggest free win.** Same countries, better points: median error 812 → 603 km, +100 points. Two effects: when fusion is torn between neighbours the pin hedges between them, and even for a sure country it moves toward where photos cluster, because the score falls off exponentially with distance (a certain US pin goes to Ohio instead of the Missouri medoid, Canada to near Toronto instead of Lake Superior, Russia to Moscow).
+  - **Text adds nothing measurable on dev** (as 1d predicted): weight 0.25 keeps it in for high-resolution photos later without letting a coin-flip clue move StreetCLIP. The "minus StreetCLIP" row shows text alone barely beats the prior.
+  - **Settings were chosen on dev's 1,000 photos with a coarse grid** (30 cells), so they may be slightly fit to dev; 1f's test sets are the check. Learned weights (logistic regression) come in Phase 6.
+
+## 2026-10-25: Phase 1d text specialists (OCR → language → country, phone numbers)
+- **Change:** `ml/extractors/text.py` (needs the OWLv2 boxes). Sign boxes (`TEXT_CLASSES`, ≤8 per photo) are padded, upscaled to ≥64 px tall, and read by EasyOCR (Apache 2.0): one text detector, then 12 script recognizers, and the best-confidence script whose letters are mostly its own wins. Lines with confidence ≥0.3 and ≥3 letters are kept. Dashcam overlay text (speed, coordinates, times, dates, camera labels, or boxes in the bottom 15% of the frame) is set aside. All kept text in a photo → fastText lid.176 (lowercased) → CLDR language→country table (`ml/data/languages.py`, official languages weighted over speaker share) → **one** `text_language` clue per photo, mixed with uniform by (1 − language confidence). Digit runs without `.`, `:` or `/` → libphonenumber → `phone_number` clue.
+- **Data:** dev (1,000). 0.23 s per photo on average (most crops have no readable text).
+- **Numbers:**
+
+| | v1 (no overlay filter) | **v2** |
+|:--|--:|--:|
+| Photos with ≥1 OCR line from a sign | 4.4% | 2.6% |
+| Photos with dashcam overlay text | (mixed in) | 1.8% |
+| `text_language` fires | 3.9% | **2.1%** (21 photos) |
+| `phone_number` fires | 1.1% (10 of 11 were timestamps / coordinates) | 0.1% (1 photo, correct: Zimbabwe) |
+| StreetCLIP top-1 on photos with a language clue → fused (weight 1) | 59.0% → 59.0% (3 fixed, 3 broken) | 61.9% → 52.4% (0 fixed, 2 broken) |
+| All dev top-1, StreetCLIP → StreetCLIP + text | 60.7% → 60.7% | 60.7% → 60.5% |
+
+  Mean log-likelihood ratio, log(P(true country) × 222), where above 0 means the clue points toward the truth: **StreetCLIP +3.96** (helps on 96% of photos), **text_language −0.23** (helps on 52%), phone_number +1.76 (n = 1).
+
+- **Takeaways:**
+  - **Text is too rare and too noisy at OSV-5M resolution to help in Phase 1.** Only 2.6% of photos have any readable sign text, and what's read is mostly brand names ("UHaul", "Cuci Motor", "Ville Santé" in Brazil), OCR misreads ("TÜRKMENBAŞY" losing its Ş → Czech), or one or two words. On average the language clue points slightly *away* from the true country. 1e should give it a low weight, and the number above is the yardstick.
+  - **Dashcam overlays are a second text source, and a shortcut.** Cameras burn speed, timestamps and labels ("PAPAGO! S37", "MIC OFF/HDR") into frames; before filtering they were half of all "text" and 10 of 11 phone fires. One Thai camera burns in its **own GPS coordinates** ("N14.547990 E100.182389"), which a trained model could learn to read. That matters for Phase 2.
+  - **Script is more reliable than language.** The correct reads were mostly non-Latin (Arabic → Morocco region) or long Spanish phrases. A future version could vote on script alone (Thai, Hangul, Georgian, Cyrillic) and only trust Latin-script language ID on longer text.
+  - **Known gaps:** EasyOCR has no Georgian, Armenian, Greek, Hebrew, Khmer, Lao, Burmese, Sinhala or Ethiopic model, and its Tamil model is broken. CLDR can't separate countries sharing an official language (Argentina vs Paraguay are both Spanish).
+  - Fixes on the way: CLDR lists dozens of regional languages for Russia (Russian came out 6% → fixed by one shared regional budget), and `hi_Latn` overwrote `hi` (Hindi → Fiji → fixed by merging script variants).
+
 ## 2026-10-25: Phase 1c OWLv2 clue detector (step 1)
 - **Change:** `ml/extractors/owlv2.py`. OWLv2 (google/owlv2-base-patch16-ensemble, Apache 2.0), an open-vocabulary detector: text queries in, scored boxes out. 10 queries (bollard, utility pole, license plate, road sign, street name sign, shop sign, text, chevron, guardrail, car). Boxes are cached down to score 0.05; per-class thresholds were chosen by eye from contact sheets of dev crops (`scripts/clue_sheets.py`). Boxes carry no country vote yet (probs = None), so this step adds no accuracy on its own.
 - **Data:** dev (1,000). 0.95 s per photo on MPS.

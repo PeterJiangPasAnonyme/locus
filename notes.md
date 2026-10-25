@@ -73,6 +73,24 @@ In this step we build all three steps (find clues, ask specialists, combine) fro
 
   4. **Findings:** crops are tiny (~20–30 px, since photos are only ~512 px tall), so most signs are unreadable. Plates are blurred by Mapillary. Africa has the fewest clues. The "chevron" query failed but found painted road lines instead - a useful clue for later.
 
+- **1d Text Specialists** (`ml/extractors/text.py`). Read the sign boxes from 1c, guess the language, and turn it into countries. All borrowed (tagged TOOL).
+  1. **How it works:** EasyOCR reads each sign crop in 12 scripts and keeps the best one. All the photo's text goes to fastText language ID, then a lookup table (`ml/data/languages.py`, built from Unicode CLDR data) turns the language into country probabilities. Digit runs go to a phone-number parser.
+
+  2. **Result on dev:** the language clue fires on only 2.1% of photos and slightly hurts when added to StreetCLIP (top-1 60.7% → 60.5%). Its average log-likelihood ratio is −0.23, against +3.96 for StreetCLIP.
+
+  3. **Why:** photos are too small to read most signs (2.6% have any readable sign text), and what's read is mostly brand names, misreads, or one or two words.
+
+  4. **Findings:** half of the raw "text" was dashcam overlay (speed, timestamps, camera labels), now filtered out. One Thai camera burns its own GPS coordinates into the frame - a cheat a trained model could learn. Script (Thai, Arabic, Cyrillic) is a more reliable clue than language.
+
+- **1e Fusion v0** (`ml/fusion/v0.py`, `ml/fusion/pin.py`, tuning in `scripts/tune_fusion.py`). Step 3, combining, with hand-picked settings.
+  1. **Prior strength:** multiply in the train country mix raised to the power 0.75, a softened version of "the US is common". Worth +8 top-1 points (60.7% → 68.8%), at a cost of 3 points of macro top-1 because small countries get pulled toward big neighbours.
+
+  2. **Clue weights:** StreetCLIP 1 (already well calibrated), language 0.25 (a coin flip on dev, kept small for sharper photos later), phone 1. Text changes only 3 dev photos.
+
+  3. **Map pin:** instead of the top country's centre, pick the point with the best *expected* GeoGuessr score over all likely countries. Same countries, median error 812 → 603 km, +100 points.
+
+  4. **Result on dev:** 68.8% top-1, 90.5% top-5, 2,938 GeoGuessr points (StreetCLIP alone: 60.7% and 2,753). Settings were picked on dev, so 1f checks them on the test sets.
+
 ---
 
 ## FILES
@@ -86,7 +104,7 @@ Committed code (the `data/` folder is generated and never committed):
 - **`requirements.txt`**: Python packages to install. *0a.*
 - **`.gitignore`**: keeps `data/`, weights, `.venv/` and caches out of git. *0a.*
 - **`scripts/`**: runnable programs, each producing files in `data/`.
-  - **`run_extractors.py`**: runs specialists over a set and caches their clues. *1a.* Uses `ml/data/images.py` and `ml/extractors/registry.py`; writes `data/runs/<set>/<extractor>.jsonl`, read by `score.py`.
+  - **`run_extractors.py`**: runs specialists over a set and caches their clues. *1a.* Uses `ml/data/images.py` and `ml/extractors/registry.py`; writes `data/runs/<set>/<extractor>.jsonl`, read by `score.py`. Extractors that need another's output (text needs owlv2) get it from that cache.
     - Pick image ids (dev, or a fixed sample of a split's on-disk images with `--limit`).
     - Skip images already in the cache with the same extractor version; delete lines from older versions.
     - For each remaining image: open it, call the extractor, append one JSON line (id, version, seconds, clues).
@@ -95,8 +113,12 @@ Committed code (the `data/` folder is generated and never committed):
     - `--examples N`: draws the kept boxes on the N photos with the most clue types.
   - **`score.py`**: scores cached clues. *1a onward.* Reads `data/runs/`; uses `ml/fusion/v0.py` and `ml/eval/metrics.py`.
     - Load every image's clues from the chosen extractors.
-    - Fuse them into one distribution (with a flat, train, or no prior).
-    - Top-5 countries = prediction; map point = top country's representative point; print metrics overall and per continent.
+    - Fuse them into one distribution with the 1e settings (or a flat, full-train, or no prior).
+    - Top-5 countries = prediction; map point = expected-score pin (or the top country's point); print metrics overall and per continent.
+  - **`tune_fusion.py`**: picks fusion settings on dev and prints the ablation table. *1e.* Reads `data/runs/dev/`; uses `ml/fusion/`.
+    - Precompute each clue type's log probabilities once, so every setting is a matrix sum.
+    - Grid over prior strength × StreetCLIP weight, then text weights; score each on dev and on dev reweighted to the train mix.
+    - Ablation: add one piece at a time, then remove one at a time from the final setup.
   - **`download_osv5m.py`**: downloads metadata and image shards. *0b.* Produces `data/osv5m/`; everything else reads it.
     - Download `train.csv` / `test.csv` from Hugging Face.
     - Stream each CSV in 500k-row chunks into Parquet with a fixed schema (IDs stay text); delete the CSV.
@@ -130,6 +152,9 @@ Committed code (the `data/` folder is generated and never committed):
       - Per sequence: contributor, first/last time and position.
       - Sort by (contributor, start time); a sequence continues the previous drive if it starts within 5 min (≤5 min overlap allowed) and 2 km of it.
       - Drive ID = running count of "new drive" starts.
+    - **`languages.py`**: language → country lookup table from Unicode CLDR data (via `babel`). *1d.* Used by `text.py`.
+      - Per country, weight each language by official status (official 1.0, regional 0.3 shared, other 0.05 × speaker share); normalize.
+      - Merge script variants ("hi" + "hi_Latn"); P(country | language) ∝ P(language on signs | country), no country-size factor.
     - **`country_names.py`**: country code → everyday English name for text prompts ("Russia", not "Russian Federation"). *1b.*
     - **`images.py`**: finds image files on disk and the ids in each set. *1a.* Used by `run_extractors.py` and `score.py`.
     - **`geo.py`**: `haversine_km`, the great-circle distance between two lat/lon points. *0d.* Used by drives, splits, the country table and metrics.
@@ -142,6 +167,11 @@ Committed code (the `data/` folder is generated and never committed):
     - **`base.py`**: the interface - photo in, list of Clues out; `name` and `version` drive the cache.
     - **`registry.py`**: extractor name → class, so scripts pick extractors by name.
     - **`prior.py`**: fake specialist that ignores the photo and returns train frequencies. Sanity check for the pipeline.
+    - **`text.py`**: OCR + language + phone-number specialists. *1d.* Needs the `owlv2` boxes (passed in as `upstream`); uses `ml/data/languages.py`; downloads fastText lid.176 to `data/models/` on first use.
+      - Crop each sign box, upscale to ≥64 px tall, find text lines, read them with each script's recognizer; keep the best script whose letters are mostly its own.
+      - Set aside dashcam overlay lines (speed, coordinates, times, dates, camera labels, or bottom 15% of the frame).
+      - Join the photo's text → language probabilities → country distribution, softened by language confidence → one `text_language` clue.
+      - Digit runs → libphonenumber → countries where the number is valid → one `phone_number` clue.
     - **`owlv2.py`**: OWLv2 clue detector. *1c.* Runs on the Mac GPU (MPS); `kept()` filters boxes by `THRESHOLDS`, used by scoring and 1d.
       - Send 10 text queries with each photo; keep every box scoring ≥ 0.05.
       - Merge overlapping boxes of the same type (non-maximum suppression); keep at most 15 per type.
@@ -150,12 +180,16 @@ Committed code (the `data/` folder is generated and never committed):
       - Once: encode one sentence per country ("A Street View photo in {name}."), with "Georgia, the Caucasus" for GE.
       - Per photo: encode the image, cosine similarity to every sentence, ×100, softmax → one `scene` clue.
       - Keeps the image embedding in the clue, so prompt variants can be re-scored without re-running the model.
-  - **`fusion/v0.py`**: `fuse()` - log prior + weighted sum of each clue's log probabilities, back to probabilities. *1a; weights tuned in 1e.*
+  - **`fusion/`**: step 3. *1a, 1e.*
+    - **`v0.py`**: `fuse()` - log prior + weighted sum of each clue's log probabilities, back to probabilities. Holds the 1e settings (`PRIOR_ALPHA`, `WEIGHTS`).
+    - **`pin.py`**: turns a country distribution into one map point. Used by `score.py` and `tune_fusion.py`.
+      - Once: sample 50 train photo locations per country; for every (country, candidate point) pair, the average GeoGuessr score of that pin for that country's photos.
+      - Per photo: expected score of each candidate = country probabilities × that table; pick the best.
   - **`models/`, `training/`**: empty placeholders for Phases 2–6.
 - **`notebooks/osv5m_analysis.ipynb`**: the Phase 0c analysis, one numbered section per column group, ending in a summary table. *0c.* Reads `data/osv5m/` and `data/derived/`.
 - **`tests/`**: run with `python -m pytest tests`.
   - **`test_metrics.py`**: checks haversine (Paris→London ≈ 343 km, across the date line), the GeoGuessr formula, top-k logic and continent coverage. *0d.*
-  - **`test_pipeline.py`**: checks Clue JSON round-trip, building distributions, that fusion sharpens agreeing clues and ignores zero-weight ones, that the cache drops lines from old extractor versions, OWLv2 thresholds, and that fusion skips boxes. *1a, 1c.*
+  - **`test_pipeline.py`**: checks Clue JSON round-trip, building distributions, that fusion sharpens agreeing clues and ignores zero-weight ones, that the cache drops lines from old extractor versions, OWLv2 thresholds, that fusion skips boxes, script detection, phone parsing, overlay patterns, the language table, and the map pin. *1a, 1c, 1d, 1e.*
 
 Generated data (not in git):
 - **`data/osv5m/`**: `train.parquet`, `test.parquet`, `images/train/{00,01,02}/*.jpg`.
@@ -164,6 +198,7 @@ Generated data (not in git):
   - one `.txt` ID list per set
   - `summary.json`
 - **`data/runs/<set>/<extractor>.jsonl`**: cached clues, one line per image.
+- **`data/models/lid.176.bin`**: fastText language-ID model (downloaded automatically).
 - **`data/derived/clue_sheets/<set>/`**: contact sheets per clue type and example photos with boxes drawn.
 - **`data/derived/`**
   - `countries.parquet`
@@ -171,3 +206,4 @@ Generated data (not in git):
   - `quadtree_cells.parquet`
   - `overlay_scan.parquet`
   - `overlay_maps.npz`
+  - `pin_points.parquet` (map-pin candidates)

@@ -52,3 +52,50 @@ def test_fuse_skips_boxes():
     a = Clue(type="scene", source="t", probs=one_hot("JP"))
     box = Clue(type="box", source="owlv2", probs=None, raw="bollard", score=0.5)
     assert np.allclose(fuse([a, box]), fuse([a]))
+
+
+def test_text_script_share_and_phone():
+    from ml.extractors.text import own_script_share, phone_dist
+    assert own_script_share("улица Ленина", "cyrillic") == 1.0
+    assert own_script_share("electrical com au", "cyrillic") == 0.0
+    p, _ = phone_dist("Tel: +48 22 123 45 67")
+    assert countries()[int(np.argmax(p))] == "PL"
+    assert phone_dist("Open 9-17") is None
+
+
+def test_language_table():
+    from ml.data.languages import country_dist_for_language
+    p = country_dist_for_language({"hi": 1.0})
+    assert countries()[int(np.argmax(p))] == "IN"
+    p = country_dist_for_language({"ru": 1.0})
+    assert countries()[int(np.argmax(p))] == "RU"
+
+
+def test_overlay_text_patterns():
+    from ml.extractors.text import OSD_RE, PHONE_RE
+    for t in ["N14.547990 94km/h", "MIC OFF/HDR", "2018/11/29 11:11:53", "PAPAGO ! S37", "107 Kmh"]:
+        assert OSD_RE.search(t), t
+    for t in ["LANE ENDS", "Cuci Motor", "TÜRKMENBAŞY"]:
+        assert not OSD_RE.search(t), t
+    assert not PHONE_RE.search("14.547990")
+
+
+def test_expected_pin_stays_in_a_certain_country():
+    from ml.data.geo import haversine_km
+    from ml.fusion.pin import Pinner
+    pin = Pinner()
+    P = np.zeros(len(countries()))
+    P[country_index("JP")] = 1
+    lat, lon = pin(P)
+    jp_lat, jp_lon = pin.country_point(np.array([country_index("JP")]))
+    assert haversine_km(lat, lon, jp_lat, jp_lon)[0] < 500
+
+
+def test_expected_pin_beats_either_country_point_when_split():
+    from ml.fusion.pin import Pinner
+    pin = Pinner()
+    P = np.zeros(len(countries()))
+    P[[country_index("AR"), country_index("PY")]] = 0.5
+    best = (P @ pin.S).max()  # expected score of the chosen pin
+    for c in ("AR", "PY"):  # vs pinning the nearest candidate to each country's point
+        assert best >= (P @ pin.S)[pin.S[country_index(c)].argmax()]

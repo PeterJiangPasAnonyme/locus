@@ -1,11 +1,11 @@
 """Score cached Clues: fuse each image's clues into one distribution, then compute metrics.
 
-    python -m scripts.score --set dev --extractors prior
-    python -m scripts.score --set dev --extractors streetclip ocr --prior flat
+    python -m scripts.score --set dev --extractors prior --prior none --pin country
+    python -m scripts.score --set dev --extractors streetclip text          # 1e defaults
 
-Prediction per image: top-5 countries of the fused distribution; map point = the top
-country's representative point (Phase 1 only predicts countries). Prints overall metrics and
-a per-continent table; results worth keeping are copied into EXPERIMENTS.md.
+Prediction per image: top-5 countries of the fused distribution (weights from ml/fusion/v0.py);
+map point = the expected-score pin (ml/fusion/pin.py) or the top country's point. Prints
+overall metrics and a per-continent table; results worth keeping go into EXPERIMENTS.md.
 """
 
 import argparse
@@ -17,7 +17,8 @@ import pandas as pd
 from ml.clues import Clue, countries, country_table
 from ml.data.images import load_meta
 from ml.eval.metrics import by_group, region_of, summarize
-from ml.fusion.v0 import fuse
+from ml.fusion.pin import Pinner
+from ml.fusion.v0 import PRIOR_ALPHA, WEIGHTS, fuse
 from scripts.run_extractors import cache_path
 
 
@@ -37,33 +38,37 @@ def log_prior(kind: str) -> np.ndarray | None:
     if kind == "flat":
         return np.full(len(countries()), -np.log(len(countries())))
     n = country_table().n_train.to_numpy()
-    return np.log(n / n.sum())  # "train"
+    alpha = PRIOR_ALPHA if kind == "tuned" else 1.0  # "train" = full train mix
+    return alpha * np.log(n / n.sum())
 
 
-def predict(clues_by_id: dict[str, list[Clue]], weights=None, prior="flat", k=5):
+def predict(clues_by_id: dict[str, list[Clue]], weights=WEIGHTS, prior="tuned", pin="expected", k=5):
     """Returns ids, (N, k) top-k country codes, (N,) predicted lat, lon."""
     lp = log_prior(prior)
     ids = list(clues_by_id)
     has_vote = {i: any(c.probs is not None for c in cs) for i, cs in clues_by_id.items()}
     P = np.stack([fuse(clues_by_id[i], weights, lp) if has_vote[i] or lp is not None
                   else np.full(len(countries()), 1 / len(countries())) for i in ids])
-    topk = np.array(countries())[np.argsort(-P, axis=1)[:, :k]]
-    pts = country_table().loc[topk[:, 0], ["lat", "lon"]].to_numpy()
-    return ids, topk, pts[:, 0], pts[:, 1]
+    order = np.argsort(-P, axis=1)
+    topk = np.array(countries())[order[:, :k]]
+    pinner = Pinner()
+    lat, lon = pinner(P) if pin == "expected" else pinner.country_point(order[:, 0])
+    return ids, topk, lat, lon
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--set", default="dev")
     p.add_argument("--extractors", nargs="+", required=True)
-    p.add_argument("--prior", choices=["flat", "train", "none"], default="flat")
+    p.add_argument("--prior", choices=["tuned", "flat", "train", "none"], default="tuned")
+    p.add_argument("--pin", choices=["expected", "country"], default="expected")
     args = p.parse_args()
 
     clues = load_clues(args.set, args.extractors)
-    ids, topk, lat, lon = predict(clues, prior=args.prior)
+    ids, topk, lat, lon = predict(clues, prior=args.prior, pin=args.pin)
     meta = load_meta(ids)
     truth = (meta.latitude.to_numpy(), meta.longitude.to_numpy(), lat, lon, meta.country.to_numpy(), topk)
-    print(f"{args.set} · {'+'.join(args.extractors)} · prior={args.prior} · n={len(ids)}")
+    print(f"{args.set} · {'+'.join(args.extractors)} · prior={args.prior} · pin={args.pin} · n={len(ids)}")
     print(pd.Series(summarize(*truth)).round(3).to_string())
     print(by_group(region_of(meta.country), *truth)[["n", "top1", "top5", "median_km", "geoguessr"]].round(3).to_markdown())
 

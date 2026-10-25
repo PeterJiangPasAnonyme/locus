@@ -59,7 +59,7 @@ class StreetCLIPExtractor(Extractor):
         e = e if isinstance(e, torch.Tensor) else e.pooler_output
         return torch.nn.functional.normalize(e, dim=-1)[0]
 
-    def __call__(self, image: Image.Image) -> list[Clue]:
+    def __call__(self, image: Image.Image, upstream=None) -> list[Clue]:
         emb = self.encode_image(image)
         probs = (self.scale * self.text_emb @ emb).softmax(dim=0).cpu().double().numpy()
         return [Clue(type="scene", source=self.name, probs=probs / probs.sum(),

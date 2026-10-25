@@ -18,6 +18,7 @@ from pathlib import Path
 from PIL import Image
 from tqdm import tqdm
 
+from ml.clues import Clue
 from ml.data.images import image_paths, set_ids
 from ml.extractors.registry import get_extractor
 
@@ -41,6 +42,18 @@ def done_ids(path: Path, version: str) -> set[str]:
     return {json.loads(l)["id"] for l in keep}
 
 
+def load_upstream(set_name: str, names: tuple[str, ...]) -> dict[str, list[Clue]]:
+    """id -> clues from the extractors this one needs (they must have been run on the set first)."""
+    out: dict[str, list[Clue]] = {}
+    for n in names:
+        path = cache_path(set_name, n)
+        if not path.exists():
+            raise SystemExit(f"run '{n}' on {set_name} first: this extractor needs its output")
+        for r in map(json.loads, path.read_text().splitlines()):
+            out.setdefault(r["id"], []).extend(Clue.from_json(c) for c in r["clues"])
+    return out
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--set", default="dev")
@@ -57,11 +70,12 @@ def main() -> None:
         ex = get_extractor(name)
         out = cache_path(set_name, name)
         out.parent.mkdir(parents=True, exist_ok=True)
+        upstream = load_upstream(set_name, ex.needs)
         todo = [i for i in ids if i not in done_ids(out, ex.version)]
         with out.open("a") as f:
             for i in tqdm(todo, desc=name):
                 t = time.perf_counter()
-                clues = ex(Image.open(paths[i]).convert("RGB"))
+                clues = ex(Image.open(paths[i]).convert("RGB"), upstream.get(i, []))
                 rec = {"id": i, "version": ex.version, "seconds": round(time.perf_counter() - t, 3),
                        "clues": [c.to_json() for c in clues]}
                 f.write(json.dumps(rec) + "\n")

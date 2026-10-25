@@ -18,5 +18,5 @@ class PriorExtractor(Extractor):
         n = country_table().n_train
         self.probs = (n / n.sum()).to_numpy()
 
-    def __call__(self, image: Image.Image) -> list[Clue]:
+    def __call__(self, image: Image.Image, upstream=None) -> list[Clue]:
         return [Clue(type="prior", source=self.name, probs=self.probs)]

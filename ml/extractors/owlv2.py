@@ -64,7 +64,7 @@ class OWLv2Extractor(Extractor):
         self.text = self.processor(text=[list(QUERIES.values())], return_tensors="pt").to(self.device)
 
     @torch.no_grad()
-    def __call__(self, image: Image.Image) -> list[Clue]:
+    def __call__(self, image: Image.Image, upstream=None) -> list[Clue]:
         px = self.processor(images=image, return_tensors="pt").to(self.device)
         out = self.model(**self.text, **px)
         # OWLv2 pads the image to a square (bottom/right) before resizing, so boxes are in the
