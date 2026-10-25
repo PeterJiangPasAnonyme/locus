@@ -8,3 +8,4 @@ tqdm
 jupyterlab
 ipykernel
 huggingface_hub
+scikit-learn

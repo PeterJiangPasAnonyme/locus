@@ -5,6 +5,7 @@
 This is a living document. Every phase in the roadmap (§5) ends with an update here.
 
 **Changelog**
+- v2.2: Phase 0c analysis (`notebooks/osv5m_analysis.ipynb`): quadtree reproduced, overlay scan, contributor leakage in official test (§5.1).
 - v2.1: Phase 0a/0b done. Repo skeleton, venv, OSV-5M download script (§5.1).
 - v2: Added the three-step framing (§0.0). The roadmap now builds a rough end-to-end version first, then replaces one box at a time.
 - v1: Each ML component is now tagged **TOOL / BASELINE / BUILD**. The plan now centers on a self-built clue dataset. "Learn" is now an adaptive drill system instead of a link library. The roadmap has been reordered.
@@ -329,5 +330,17 @@ Strategy: first build a **rough end-to-end version** of all three steps from bor
 - 0b ✅ `scripts/download_osv5m.py` fetches `train.csv`/`test.csv` → Parquet (drops `thumb_original_url`; IDs kept as strings) plus image shards (default: `images/train/00`), then deletes the CSVs. Current slice on disk (2.8 GB): `data/osv5m/{train,test}.parquet` (4,894,684 / 210,122 rows) + `images/train/00/*.jpg` (50,000 images, all matched to metadata by `id`).
   - OSV-5M facts: train = 98 zips × ~2.5 GB (~250 GB total), test = 5 zips (~9.4 GB). Metadata columns include `country`, `sequence`, `captured_at`, `drive_side`, `climate`, `land_cover`, `road_index`, `dist_sea`, `region`/`sub-region`/`city`, `quadtree_10_1000`, `creator_id`.
   - Hardware: M1, 8 GB RAM, ~50 GB free disk, so work on slices and stream large files.
-- 0c ⏳ exploration notebook (user writes; checklist: columns, country imbalance → trivial baseline, map, sequences/leakage, image grid, official-split leakage, load speed).
+- 0c ✅ `notebooks/osv5m_analysis.ipynb`: OSV-5M metadata analysis, one numbered section per column group (§12 = summary table). Key findings:
+  - **Imbalance:** 222 countries; US = 24.9% of train; 7 countries cover 50%, 49 cover 90%; 80 countries have <1000 images. 87.5% of images are in the northern hemisphere.
+  - **Train ≠ test mix:** the official test is resampled to be more even (US 11.4%, DE 5.6% → 0.6%; small countries ~7× more common). Trivial baseline = 24.9% train / **11.4% test**. A prior learned from train is wrong for test, which matters for fusion (§2.4).
+  - **Quadtree:** `quadtree_10_N` = adaptive quadtree, split while a cell has >N images, max depth 10 (≈0.18° lat). 7 nested resolutions (N = 500…50000 → 18,201…268 cells). Cells over N are all depth-10 city cells. Balanced vs the fixed 100×100 `cell` grid. Ready-made geocell classes for Phase 2.
+  - **Sequences:** 1.39M sequences, 45% single-image, median consecutive gap 222 m / 21 s. **0 sequences shared between train and official test**. Shards are random samples (shard 00 country mix matches full train to 3 decimals).
+  - **Label bug:** `drive_side` (1 = left, 0 = right) is **wrong for GB** (all 138k coded right). Rebuild from country → side for Phase 4.
+  - **Shortcut risk:** single creators take >80% of images in some countries (TT, PK, RW, …), and some have burned-in watermarks (Swedish Motormännen/roadroid banner). The model may learn the photographer instead of the place.
+  - Codes `land_cover`/`climate`/`soil` have undocumented meanings. `dist_sea` units are unresolved (not km; lakes seem to count). Low priority.
+- Deeper findings (same notebook, §5, §8–11):
+  - **road_index** = one constant per country (139 have it, 83 missing), matching the WEF "quality of road infrastructure" 1–7 score. It's a pure function of country, so never use it as a feature or target.
+  - **Sequence** = one contributor's upload chunk, cut by Mapillary's tools on time/distance gaps. Long drives get split: 32% of a contributor's next sequences start within 5 min and 2 km. **Test is ~1 km from train**, but 98% of test images share a contributor with train and 29% have a same-contributor, same-hour train neighbour, so official test scores can include photographer/camera shortcuts. **Plan: add a contributor-disjoint dev split in 0d.**
+  - **Quadtree** reproduced exactly (100% of IDs, all 7 N) by `ml/data/quadtree.py`: root = data bbox, split at **≥ N** images, max depth 10, midpoint cuts, children SW→SE→NW→NE, DFS-numbered leaves (Z-order), empty children dropped. Test uses the train tree. IDs encode nothing on their own, so look up boxes in `data/derived/quadtree_cells.parquet`. Dense cities hit depth 10 (~25×14 km in Paris), which caps cell precision.
+  - **Overlays:** `scripts/scan_overlays.py` (no ML: per contributor×country average photo, static + sharp pixels in the top/bottom bands). Flags 70–124 groups = **7–12% of train** (60% of train scanned); worst-hit countries are KW 95%, RW 92%, QA 73%, SV 71%. Cropping the top 12% + bottom 25% removes a median 81% of overlay pixels but fully cleans only ~40% of groups. Deleting `creator_id` doesn't help (the model sees pixels). Plan: crop and/or mask, cap per-contributor share, contributor-disjoint eval, saliency checks in Phase 2. Clue-crop classifiers (Phase 4) are mostly unaffected.
 - 0d ⏳ dev subset + split decision, first EXPERIMENTS.md entry.
