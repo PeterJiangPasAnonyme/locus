@@ -19,6 +19,35 @@ Every model outputs a ranked list of countries (best guess first) and one map po
 - **test_unseen** has only new photographers, so it's the honest score.
 - **val / dev** are for tuning and never count as the final result.
 
+## 2026-10-25: Phase 1c OWLv2 clue detector (step 1)
+- **Change:** `ml/extractors/owlv2.py`. OWLv2 (google/owlv2-base-patch16-ensemble, Apache 2.0), an open-vocabulary detector: text queries in, scored boxes out. 10 queries (bollard, utility pole, license plate, road sign, street name sign, shop sign, text, chevron, guardrail, car). Boxes are cached down to score 0.05; per-class thresholds were chosen by eye from contact sheets of dev crops (`scripts/clue_sheets.py`). Boxes carry no country vote yet (probs = None), so this step adds no accuracy on its own.
+- **Data:** dev (1,000). 0.95 s per photo on MPS.
+- **Numbers:**
+
+| Clue | Threshold | Photos with ≥1 box | Notes from the contact sheets |
+|:--|--:|--:|:--|
+| utility_pole | 0.20 | 71.0% | clean from 0.20 |
+| car | 0.30 | 54.8% | not a clue itself |
+| **any text-bearing** (road / street-name / shop sign, text) | | **50.1%** | candidates for OCR in 1d |
+| road_sign | 0.30 | 33.9% | give-way, no-parking, chevron arrows |
+| street_name_sign | 0.20 | 25.1% | some readable (Turkmen "TÜRKMENBAŞY"), most too small |
+| guardrail | 0.30 | 20.5% | clean from 0.30 |
+| shop_sign | 0.15 | 17.0% | text-heavy even at low scores; some graffiti |
+| bollard | 0.30 | 10.7% | below 0.30 mostly tiny dark junk |
+| license_plate | 0.25 | 10.6% | **blurred by Mapillary**: only colour and shape usable |
+| text | 0.15 | 2.4% | a bare word makes a weak query |
+| chevron | — | — | **query fails**: finds painted road lines instead |
+
+  Per continent, text-bearing boxes: Asia 57%, North America 56%, South America 53%, Oceania 47%, Europe 44%, Africa 37%.
+
+- **Takeaways:**
+  - **Clue crops are tiny:** median box ≈ 0.1–0.2% of the photo (~20–30 px across), because OSV-5M photos are only ~512 px tall. This limits OCR (1d) and the Phase 4 clue classifiers. Some may need to work from the full-resolution Mapillary image.
+  - **Text has the best coverage of the "hard" clues** (half of photos), but most signs are illegible. Expect OCR to fire on far fewer than 50%.
+  - **Africa has the fewest clues** of every kind, and it's also StreetCLIP's weakest continent (32% top-1).
+  - **License plates are blurred** in Mapillary (and Google) imagery, so a plate classifier can only use colour and shape (e.g. yellow rear plates in NL/UK/LU).
+  - **Road-line colour is a free bonus:** the failed "chevron" query found yellow centre lines and dashes, which GeoGuessr players use. A candidate class for Phase 4/5 with a better query ("road marking").
+  - Oversized boxes are rare (<1% of kept boxes over 10% of the photo, except guardrails, which really are long).
+
 ## 2026-10-25: Phase 1b StreetCLIP zero-shot (whole-scene specialist)
 - **Change:** first model that looks at the photo. `ml/extractors/streetclip.py`: StreetCLIP (CLIP ViT-L/14-336 trained on street photos, CC BY-NC 4.0) compares each photo with 222 sentences "A Street View photo in {country}." and softmaxes the similarities into country probabilities. No training on our data (zero-shot). No prior (`--prior none`).
 - **Data:** dev (1,000 val images, ~test country mix). 0.37 s per image on the M1 GPU (MPS).

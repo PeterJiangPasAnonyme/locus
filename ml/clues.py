@@ -3,6 +3,8 @@
 A Clue says *what kind of evidence* it is, *where* in the image it was found, *what* was seen,
 and a probability distribution over countries. Fusion only ever reads `probs`, so any
 specialist (borrowed now, ours later) can be swapped in without touching the rest.
+Detector boxes (step 1) are Clues with probs=None: they say "there's a bollard here" but
+nothing about the country yet.
 
 Countries are indexed in a fixed order: COUNTRIES[i] is the code for probs[i]. The order is
 the sorted list of countries in our train split (data/derived/countries.parquet), so a model
@@ -39,13 +41,15 @@ def country_index(code: str) -> int:
 class Clue:
     type: str                                   # "scene", "text_language", "phone_number", "prior", ...
     source: str                                 # extractor that produced it, e.g. "streetclip"
-    probs: np.ndarray                           # (len(countries()),) sums to 1
+    probs: np.ndarray | None                    # (len(countries()),) sums to 1; None = no country vote
     box: tuple[float, float, float, float] | None = None   # (x0, y0, x1, y1) in pixels; None = whole image
     raw: str | None = None                      # what was seen: OCR text, detected label, ...
     score: float | None = None                  # detector / reader confidence, if any
     extra: dict = field(default_factory=dict)   # anything else worth keeping (top language, ...)
 
     def __post_init__(self):
+        if self.probs is None:
+            return
         self.probs = np.asarray(self.probs, dtype=np.float64)
         assert self.probs.shape == (len(countries()),), "probs must cover every country"
         assert abs(self.probs.sum() - 1) < 1e-4, "probs must sum to 1"
@@ -56,7 +60,7 @@ class Clue:
 
     def to_json(self) -> dict:
         d = asdict(self)
-        d["probs"] = np.round(self.probs, 7).tolist()
+        d["probs"] = None if self.probs is None else np.round(self.probs, 7).tolist()
         return d
 
     @classmethod

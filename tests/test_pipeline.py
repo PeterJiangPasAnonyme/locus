@@ -39,3 +39,16 @@ def test_cache_drops_other_versions(tmp_path):
     f.write_text("".join(json.dumps({"id": i, "version": v}) + "\n" for i, v in [("a", "1"), ("b", "2"), ("c", "2")]))
     assert done_ids(f, "2") == {"b", "c"}
     assert len(f.read_text().splitlines()) == 2
+
+
+def test_owlv2_kept_uses_class_thresholds():
+    from ml.extractors.owlv2 import kept
+    boxes = [Clue(type="box", source="owlv2", probs=None, raw="bollard", score=s, box=(0, 0, 1, 1)) for s in (0.2, 0.35)]
+    boxes.append(Clue(type="box", source="owlv2", probs=None, raw="chevron", score=0.9, box=(0, 0, 1, 1)))
+    assert [c.score for c in kept(boxes)] == [0.35]
+
+
+def test_fuse_skips_boxes():
+    a = Clue(type="scene", source="t", probs=one_hot("JP"))
+    box = Clue(type="box", source="owlv2", probs=None, raw="bollard", score=0.5)
+    assert np.allclose(fuse([a, box]), fuse([a]))

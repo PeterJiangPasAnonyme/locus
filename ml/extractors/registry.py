@@ -13,9 +13,15 @@ def _streetclip():
     return StreetCLIPExtractor
 
 
+def _owlv2():
+    from ml.extractors.owlv2 import OWLv2Extractor
+    return OWLv2Extractor
+
+
 EXTRACTORS = {
     "prior": _prior,
     "streetclip": _streetclip,
+    "owlv2": _owlv2,
 }
 
 

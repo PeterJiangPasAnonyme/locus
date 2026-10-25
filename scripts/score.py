@@ -44,7 +44,8 @@ def predict(clues_by_id: dict[str, list[Clue]], weights=None, prior="flat", k=5)
     """Returns ids, (N, k) top-k country codes, (N,) predicted lat, lon."""
     lp = log_prior(prior)
     ids = list(clues_by_id)
-    P = np.stack([fuse(clues_by_id[i], weights, lp) if clues_by_id[i] or lp is not None
+    has_vote = {i: any(c.probs is not None for c in cs) for i, cs in clues_by_id.items()}
+    P = np.stack([fuse(clues_by_id[i], weights, lp) if has_vote[i] or lp is not None
                   else np.full(len(countries()), 1 / len(countries())) for i in ids])
     topk = np.array(countries())[np.argsort(-P, axis=1)[:, :k]]
     pts = country_table().loc[topk[:, 0], ["lat", "lon"]].to_numpy()

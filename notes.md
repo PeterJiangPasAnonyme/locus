@@ -64,6 +64,15 @@ In this step we build all three steps (find clues, ask specialists, combine) fro
 
   4. **Findings:** remaining mistakes are mostly neighbours (Argentina→Paraguay, Russia→Belarus, US↔Canada), which text clues should fix. Africa is weakest (32% top-1). Its confidence is honest - when it says 80% it's right ~86% of the time.
 
+- **1c OWLv2** (`ml/extractors/owlv2.py`). Step 1, finding clues, borrowed for now (tagged TOOL; the baseline for our Phase 5 detector).
+  1. **How it works:** OWLv2 takes text queries ("a roadside bollard", "a street name sign") and draws scored boxes around matches. Boxes don't vote on a country yet - text boxes go to OCR in 1d, the rest seed the Phase 3 clue dataset.
+
+  2. **Thresholds:** picked per clue type by looking at contact sheets of crops grouped by score (`scripts/clue_sheets.py`), e.g. bollards are real from 0.30, poles from 0.20.
+
+  3. **How often clues appear on dev:** utility poles 71%, any text-bearing sign 50%, road signs 34%, bollards 11%, plates 11%.
+
+  4. **Findings:** crops are tiny (~20–30 px, since photos are only ~512 px tall), so most signs are unreadable. Plates are blurred by Mapillary. Africa has the fewest clues. The "chevron" query failed but found painted road lines instead - a useful clue for later.
+
 ---
 
 ## FILES
@@ -81,6 +90,9 @@ Committed code (the `data/` folder is generated and never committed):
     - Pick image ids (dev, or a fixed sample of a split's on-disk images with `--limit`).
     - Skip images already in the cache with the same extractor version; delete lines from older versions.
     - For each remaining image: open it, call the extractor, append one JSON line (id, version, seconds, clues).
+  - **`clue_sheets.py`**: contact sheets of detector crops for picking thresholds by eye. *1c.* Reads `data/runs/<set>/owlv2.jsonl`; writes `data/derived/clue_sheets/<set>/`.
+    - Per clue type: one row per score band, random crops from that band with their score.
+    - `--examples N`: draws the kept boxes on the N photos with the most clue types.
   - **`score.py`**: scores cached clues. *1a onward.* Reads `data/runs/`; uses `ml/fusion/v0.py` and `ml/eval/metrics.py`.
     - Load every image's clues from the chosen extractors.
     - Fuse them into one distribution (with a flat, train, or no prior).
@@ -130,6 +142,10 @@ Committed code (the `data/` folder is generated and never committed):
     - **`base.py`**: the interface - photo in, list of Clues out; `name` and `version` drive the cache.
     - **`registry.py`**: extractor name → class, so scripts pick extractors by name.
     - **`prior.py`**: fake specialist that ignores the photo and returns train frequencies. Sanity check for the pipeline.
+    - **`owlv2.py`**: OWLv2 clue detector. *1c.* Runs on the Mac GPU (MPS); `kept()` filters boxes by `THRESHOLDS`, used by scoring and 1d.
+      - Send 10 text queries with each photo; keep every box scoring ≥ 0.05.
+      - Merge overlapping boxes of the same type (non-maximum suppression); keep at most 15 per type.
+      - Save each as a `box` clue (type, score, pixel coordinates, no country vote).
     - **`streetclip.py`**: StreetCLIP zero-shot scene specialist. *1b.* Uses `ml/data/country_names.py`; runs on the Mac GPU (MPS).
       - Once: encode one sentence per country ("A Street View photo in {name}."), with "Georgia, the Caucasus" for GE.
       - Per photo: encode the image, cosine similarity to every sentence, ×100, softmax → one `scene` clue.
@@ -139,7 +155,7 @@ Committed code (the `data/` folder is generated and never committed):
 - **`notebooks/osv5m_analysis.ipynb`**: the Phase 0c analysis, one numbered section per column group, ending in a summary table. *0c.* Reads `data/osv5m/` and `data/derived/`.
 - **`tests/`**: run with `python -m pytest tests`.
   - **`test_metrics.py`**: checks haversine (Paris→London ≈ 343 km, across the date line), the GeoGuessr formula, top-k logic and continent coverage. *0d.*
-  - **`test_pipeline.py`**: checks Clue JSON round-trip, building distributions, that fusion sharpens agreeing clues and ignores zero-weight ones, and that the cache drops lines from old extractor versions. *1a.*
+  - **`test_pipeline.py`**: checks Clue JSON round-trip, building distributions, that fusion sharpens agreeing clues and ignores zero-weight ones, that the cache drops lines from old extractor versions, OWLv2 thresholds, and that fusion skips boxes. *1a, 1c.*
 
 Generated data (not in git):
 - **`data/osv5m/`**: `train.parquet`, `test.parquet`, `images/train/{00,01,02}/*.jpg`.
@@ -148,6 +164,7 @@ Generated data (not in git):
   - one `.txt` ID list per set
   - `summary.json`
 - **`data/runs/<set>/<extractor>.jsonl`**: cached clues, one line per image.
+- **`data/derived/clue_sheets/<set>/`**: contact sheets per clue type and example photos with boxes drawn.
 - **`data/derived/`**
   - `countries.parquet`
   - `baselines.json`
