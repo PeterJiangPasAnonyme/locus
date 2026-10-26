@@ -91,6 +91,21 @@ In this step we build all three steps (find clues, ask specialists, combine) fro
 
   4. **Result on dev:** 68.8% top-1, 90.5% top-5, 2,938 GeoGuessr points (StreetCLIP alone: 60.7% and 2,753). Settings were picked on dev, so 1f checks them on the test sets.
 
+- **1f Full Evaluation** (`scripts/eval_phase1.py`, numbers in `EXPERIMENTS.md`). The 1e system, unchanged, on 1,000 photos from each test set.
+
+  | Set | Top-1 | GeoGuessr | vs StreetCLIP alone |
+  |---|---|---|---|
+  | test_unseen | 75.7% | 3,363 | +10 top-1, +184 points |
+  | test_official | 58.2% | 2,365 | +6 top-1, −90 points |
+
+  1. **test_unseen (the honest score):** works as designed - 92% of the country-only ceiling, and dev predicted it correctly.
+
+  2. **test_official:** more right countries but fewer points. Its photos are spread evenly across the map, even inside countries (half of its US photos are in the west vs a third in train), so the prior and the pin, which both learned "where photos usually are" from train, pull guesses the wrong way. Dev didn't catch this because its photos come from val, which clusters like train.
+
+  3. **Lesson:** a dev set has to match the target in *where photos are*, not just in which countries. We didn't re-tune on test; a spatially even dev set is a fix for later.
+
+  4. **Still weakest:** Africa (32–47%) and rare countries - the targets for Phase 2.
+
 ---
 
 ## FILES
@@ -119,6 +134,9 @@ Committed code (the `data/` folder is generated and never committed):
     - Precompute each clue type's log probabilities once, so every setting is a matrix sum.
     - Grid over prior strength × StreetCLIP weight, then text weights; score each on dev and on dev reweighted to the train mix.
     - Ablation: add one piece at a time, then remove one at a time from the final setup.
+  - **`eval_phase1.py`**: the Phase 1 report on dev, test_unseen and test_official. *1f.* Reads `data/runs/` and `data/derived/baselines.json`; uses `score.py`'s `predict`.
+    - On the same sampled photos: always-US, true country's point, StreetCLIP alone, and the full Phase 1 system; plus the full-set contributor oracle.
+    - 95% bootstrap intervals, rare vs common countries, per-continent table.
   - **`download_osv5m.py`**: downloads metadata and image shards. *0b.* Produces `data/osv5m/`; everything else reads it.
     - Download `train.csv` / `test.csv` from Hugging Face.
     - Stream each CSV in 500k-row chunks into Parquet with a fixed schema (IDs stay text); delete the CSV.
@@ -192,12 +210,12 @@ Committed code (the `data/` folder is generated and never committed):
   - **`test_pipeline.py`**: checks Clue JSON round-trip, building distributions, that fusion sharpens agreeing clues and ignores zero-weight ones, that the cache drops lines from old extractor versions, OWLv2 thresholds, that fusion skips boxes, script detection, phone parsing, overlay patterns, the language table, and the map pin. *1a, 1c, 1d, 1e.*
 
 Generated data (not in git):
-- **`data/osv5m/`**: `train.parquet`, `test.parquet`, `images/train/{00,01,02}/*.jpg`.
+- **`data/osv5m/`**: `train.parquet`, `test.parquet`, `images/train/{00,01,02}/*.jpg`, `images/test/00/*.jpg`.
 - **`data/splits/`**
   - `splits.parquet` (id → set, dev flag, drive, contributor, country)
   - one `.txt` ID list per set
   - `summary.json`
-- **`data/runs/<set>/<extractor>.jsonl`**: cached clues, one line per image.
+- **`data/runs/<set>/<extractor>.jsonl`**: cached clues, one line per image (`dev`, `test_unseen_1000`, `test_official_1000`).
 - **`data/models/lid.176.bin`**: fastText language-ID model (downloaded automatically).
 - **`data/derived/clue_sheets/<set>/`**: contact sheets per clue type and example photos with boxes drawn.
 - **`data/derived/`**

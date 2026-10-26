@@ -19,6 +19,47 @@ Every model outputs a ranked list of countries (best guess first) and one map po
 - **test_unseen** has only new photographers, so it's the honest score.
 - **val / dev** are for tuning and never count as the final result.
 
+## 2026-10-25: Exploration: one-knob weight sweeps (no settings changed)
+- **Change:** none. How each fusion v0 weight changes results, on cached dev clues.
+- **Weight sweeps** (dev, expected-score pin, one knob moved, others at the 1e defaults; "changed" = photos whose top country differs from the default):
+
+| Knob | Values tried | Best GeoGuessr | What happens |
+|:--|:--|:--|:--|
+| text_language | 0 – 8 | 0 – 0.25 (2,938) | Top-1 on the 21 photos with text falls 66.7% → 61.9% (w 1) → 42.9% (w 4) → 28.6% (w 8); all dev 68.8% → 68.0% |
+| scene | 0.25 – 4 | 1 (2,938) | Below 1 the prior takes over (w 0.25: 46.4% top-1). Above 1 top-1 falls but macro rises (42.7% → 47.5% at w 4) |
+| alpha | 0 – 2 | 0.75 (2,938) | Mirror image of scene: α 0.5 changes the same 77 photos as scene 1.5, since only α / w_scene sets the ranking |
+| phone_number | 0, 1, 4 | 1 (2,938) | Fires on one photo; 0 loses it (−3 points) |
+
+- **Takeaways:**
+  - **Trusting text more makes it worse, steadily.** It's not just too weak to help: it is wrong often enough that at weight 8 it drags its own photos from 67% to 29%. Weight ≤ 0.25 is right for OSV-5M resolution.
+  - **The scene weight and the prior trade off against each other.** A stronger StreetCLIP helps small countries (macro) and a stronger prior helps big ones (top-1); 1e's setting sits where GeoGuessr peaks.
+
+## 2026-10-25: Phase 1f full Phase 1 evaluation (test_unseen + test_official)
+- **Change:** none to the system. The 1e settings (prior α 0.75, weights scene 1 / text_language 0.25 / phone 1, expected-score pin) run unchanged on both test sets (`scripts/eval_phase1.py`). Test image shard 00 downloaded (50,000 official test photos; its country mix is within 1.6% total variation of the full test).
+- **Data:** 1,000 photos sampled (seed 0) from each test set's on-disk images. StreetCLIP + OWLv2 + text run on all 2,000 (~30 min per set). Baselines recomputed on the same photos, plus the contributor oracle on the full set.
+- **Numbers:**
+
+| | test_unseen top-1 | top-5 | macro | median km | GeoGuessr | test_official top-1 | top-5 | macro | median km | GeoGuessr |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Always US | 23.3% | 43.3% | 1.1% | 7,250 | 687 | 12.1% | 21.2% | 0.7% | 8,998 | 403 |
+| Contributor oracle (full set) | 22.8% | 44.3% | 0.6% | 7,392 | 646 | 68.3% | 85.2% | 43.7% | 508 | 2,883 |
+| StreetCLIP alone (flat prior, country point) | 65.7% | 88.9% | 46.9% | 462 | 3,178 | 52.6% | 80.5% | 39.2% | 995 | 2,455 |
+| **Phase 1 system** | **75.7%** | **93.3%** | **49.9%** | **386** | **3,363** | **58.2%** | **84.1%** | **35.1%** | **1,116** | **2,365** |
+| True country's point (ceiling) | 100% | 100% | 100% | 333 | 3,665 | 100% | 100% | 100% | 534 | 3,265 |
+
+  Phase 1 95% bootstrap: test_unseen top-1 [73.1%, 78.3%], GeoGuessr [3,274, 3,452]; test_official top-1 [55.0%, 61.3%], GeoGuessr [2,274, 2,456]. **Paired, Phase 1 − StreetCLIP:** test_unseen **+184 points [+129, +241]**, +10.0 top-1; test_official **−90 points [−156, −24]**, +5.6 top-1.
+
+  Prior × pin on test_official (GeoGuessr): flat/country 2,457, flat/expected 2,397, α 0.75/country 2,361, α 0.75/expected 2,365. Rare countries (<1,000 train photos; 59 of the 1,000 official photos, 1 in unseen, 8 in dev): top-1 34% with a flat prior → 15% with α 0.75.
+
+  Per continent, Phase 1 top-1 (unseen / official): North America 91% / 81%, Oceania 97% / 79%, Asia 84% / 46%, Europe 65% / 65%, South America 69% / 57%, Africa 47% / 32%.
+
+- **Takeaways:**
+  - **On new photographers (the honest set) Phase 1 works as designed:** 75.7% top-1 and 3,363 points, 92% of the country-only ceiling, and dev's reweighted estimate (75.5% top-1) was right. The contributor shortcut is worth nothing here.
+  - **On the official test, the 1e settings lose points (−90) while gaining top-1 (+5.6).** Cause: the official test is spread more evenly across the map, *within* countries too (US photos west of −100°: 49% vs 32% in train; Alaska + Hawaii 6.7% vs 0.4%), and has 6% rare-country photos. The prior ("big countries are common") and the pin ("photos cluster near Toronto / Ohio / Moscow") both encode train's clustering. Dev copied the official test's *country* mix but its photos come from val, so their *spread* is train-like: **dev predicted test_unseen, not test_official.**
+  - **We didn't re-tune on test.** The settings stay as chosen. The fix belongs in later phases: a second dev set resampled to be spatially even (built from val the way the official test was built), and settings picked per target (the GeoGuessr product targets an even world map, like the official test).
+  - **Phase 1 is still below the contributor oracle on test_official (58.2% vs 68.3%),** which is why published OSV-5M numbers need the test_unseen column next to them.
+  - **Weakest areas are the same everywhere:** Africa (32–47%) and rare countries. Phase 2 (our scene model, trained with balanced geocells) targets them.
+
 ## 2026-10-25: Phase 1e fusion v0 (prior strength, clue weights, map pin)
 - **Change:** chose fusion v0's settings on dev (`scripts/tune_fusion.py`, cached clues only) and added a second way to place the map pin (`ml/fusion/pin.py`). Fused log-probability = α · log(train share) + Σ w_type · log P_clue. The **expected-score pin** picks, from 50 sampled train photo locations per country (11k candidates), the point with the highest *expected* GeoGuessr score under the fused distribution, instead of the top country's single point. **NLL** (negative log-likelihood, the average of −log P(true country)) is the tuning yardstick for confidence: lower = more probability on the right answer. It punishes confident mistakes, which top-1 ignores.
 - **Data:** dev (1,000). `tm_` columns reweight dev photos so the country mix matches train (each photo × train_share / dev_share): a stand-in for test_unseen, which follows the train mix, while dev follows the official test mix.
@@ -54,7 +95,7 @@ Every model outputs a ranked list of countries (best guess first) and one map po
 
 - **Takeaways:**
   - **The prior is worth ~8 top-1 points even on a test-mix set.** Only the ratio α / w_scene changes the ranking; w_scene alone is a temperature (it changes confidence, not order). StreetCLIP at weight 1 is already best calibrated, so the choice is α. NLL is flat-bottomed between 0.5 and 1; 0.75 has the best dev NLL and is near the top on both mixes. **Cost: macro top-1 46% → 43%**, since the prior pulls small countries toward big neighbours (PY → AR). The train mix itself would prefer α = 1.
-  - **The pin was the biggest free win.** Same countries, better points: median error 812 → 603 km, +100 points. Two effects: when fusion is torn between neighbours the pin hedges between them, and even for a sure country it moves toward where photos cluster, because the score falls off exponentially with distance (a certain US pin goes to Ohio instead of the Missouri medoid, Canada to near Toronto instead of Lake Superior, Russia to Moscow).
+  - **The pin was the biggest free win.** Same countries, better points: median error 812 → 603 km, +100 points. Two effects: when fusion is torn between neighbours the pin hedges between them, and even for a sure country it moves toward where photos cluster, because the score falls off exponentially with distance (a certain US pin goes to Ohio instead of the Missouri medoid, Canada to near Toronto instead of Lake Superior, Russia to Moscow). It can't land in the sea between two far-apart guesses (Spain or Argentina): candidates are real train photo locations, not an average of coordinates, and since the score falls off exponentially a mid-ocean point earns little whichever is right, so it commits to one side. It only hedges between neighbours, where a border point loses little either way.
   - **Text adds nothing measurable on dev** (as 1d predicted): weight 0.25 keeps it in for high-resolution photos later without letting a coin-flip clue move StreetCLIP. The "minus StreetCLIP" row shows text alone barely beats the prior.
   - **Settings were chosen on dev's 1,000 photos with a coarse grid** (30 cells), so they may be slightly fit to dev; 1f's test sets are the check. Learned weights (logistic regression) come in Phase 6.
 
